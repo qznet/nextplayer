@@ -1,9 +1,9 @@
 package dev.anilbeesetti.nextplayer.feature.player.service
 
+import dev.anilbeesetti.nextplayer.feature.player.model.DecoderMode
 import dev.anilbeesetti.nextplayer.feature.player.model.DecoderRecoveryState
 import dev.anilbeesetti.nextplayer.feature.player.model.DecoderRecoveryStatus
 import dev.anilbeesetti.nextplayer.feature.player.model.DecoderTrackType
-import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.DecoderMode
 
 /** Keeps NextPlayer's decoder fallback policy separate from nextlib's decoder switching. */
 internal class DecoderRecoveryManager {
@@ -18,72 +18,125 @@ internal class DecoderRecoveryManager {
             audioRecovery.state,
         ).maxBy { it.status }
 
-    fun onUserSelection(trackType: DecoderTrackType, mode: DecoderMode) {
+    fun onMediaItemChanged(audioMode: DecoderMode = DecoderMode.AUTO) {
+        videoRecovery.reset()
+        onUserSelection(
+            DecoderTrackType.AUDIO,
+            mode = audioMode,
+        )
+    }
+
+    fun onVideoReady(mode: DecoderMode) {
+        if (videoRecovery.pendingRetry != null) return
+        videoRecovery.lastWorkingMode = mode.videoBackend
+        onDecoderInitialized(DecoderTrackType.VIDEO)
+    }
+
+    fun onUserSelection(
+        trackType: DecoderTrackType,
+        mode: DecoderMode,
+        effectiveMode: DecoderMode = mode,
+    ) {
         recoveryFor(trackType = trackType).apply {
-            reset()
+            if (trackType == DecoderTrackType.VIDEO) {
+                state = DecoderRecoveryState()
+                failedModes.remove(effectiveMode.videoBackend)
+                pendingRetry = null
+            } else {
+                reset()
+            }
             requiresConfirmation = mode != DecoderMode.AUTO
         }
     }
 
-    fun onDecoderFailure(trackType: DecoderTrackType, mode: DecoderMode): DecoderRetry? {
-        val recovery = recoveryFor(trackType = trackType)
-        if (recovery.failedMode == mode) {
-            return null
-        }
+    fun onDecoderFailure(
+        trackType: DecoderTrackType,
+        mode: DecoderMode,
+        canTryHwPlus: Boolean = false,
+        requestedMode: DecoderMode = mode,
+        retrySoftwareReader: Boolean = false,
+        showConfirmation: Boolean = true,
+    ): DecoderRetry? {
+        val recovery = recoveryFor(trackType)
+        val failedMode = if (trackType == DecoderTrackType.VIDEO) mode.videoBackend else mode
+        if (!retrySoftwareReader && !recovery.failedModes.add(failedMode)) return null
 
-        recovery.failedMode = mode
-        if (recovery.fallbackModes == null) {
-            recovery.fallbackModes = ArrayDeque(mode.fallbackModes())
+        val candidates = when (trackType) {
+            DecoderTrackType.VIDEO -> listOfNotNull(
+                DecoderMode.FFMPEG.takeIf { retrySoftwareReader },
+                recovery.lastWorkingMode?.takeUnless { it == DecoderMode.HW_PLUS && !canTryHwPlus },
+                when (failedMode) {
+                    DecoderMode.HARDWARE -> DecoderMode.HW_PLUS.takeIf { canTryHwPlus }
+                    DecoderMode.HW_PLUS, DecoderMode.FFMPEG -> DecoderMode.HARDWARE
+                    DecoderMode.AUTO -> null
+                },
+                DecoderMode.FFMPEG.takeUnless { failedMode == DecoderMode.FFMPEG },
+            )
+
+            DecoderTrackType.AUDIO -> if (mode == DecoderMode.FFMPEG) {
+                listOf(DecoderMode.AUTO.takeIf { recovery.requiresConfirmation })
+            } else {
+                listOf(DecoderMode.FFMPEG)
+            }.filterNotNull()
         }
-        if (recovery.fallbackModes.isNullOrEmpty()) {
+        val fallbackMode = candidates.firstOrNull { it !in recovery.failedModes }
+        if (fallbackMode == null) {
+            recovery.pendingRetry = null
             recovery.state = DecoderRecoveryState(
-                status = DecoderRecoveryStatus.FAILED,
-                trackType = trackType,
+                DecoderRecoveryStatus.FAILED,
+                trackType,
             )
             return null
         }
 
-        if (recovery.requiresConfirmation) {
+        val retry = DecoderRetry(
+            trackType,
+            fallbackMode,
+        )
+        recovery.pendingRetry = retry
+        if (recovery.requiresConfirmation && showConfirmation && !retrySoftwareReader) {
             recovery.state = DecoderRecoveryState(
                 status = DecoderRecoveryStatus.AWAITING_CONFIRMATION,
                 trackType = trackType,
-                unsupportedMode = mode,
+                unsupportedMode = requestedMode,
             )
             return null
         }
-
-        val fallbackMode = checkNotNull(recovery.fallbackModes).removeFirst()
-        recovery.state = DecoderRecoveryState(
-            status = DecoderRecoveryStatus.RECOVERING,
-            trackType = trackType,
-        )
-        return DecoderRetry(
-            trackType = trackType,
-            mode = fallbackMode,
-        )
+        return startRetry(retry)
     }
 
     fun confirmFallback(): DecoderRetry? {
         if (state.status != DecoderRecoveryStatus.AWAITING_CONFIRMATION) return null
         val trackType = state.trackType ?: return null
-        val recovery = recoveryFor(trackType = trackType)
-        if (recovery.fallbackModes.isNullOrEmpty()) return null
-        val fallbackMode = checkNotNull(recovery.fallbackModes).removeFirst()
+        return recoveryFor(trackType).pendingRetry?.let(::startRetry)
+    }
 
+    fun takeRetry(retry: DecoderRetry): Boolean {
+        val recovery = recoveryFor(retry.trackType)
+        if (recovery.pendingRetry !== retry ||
+            recovery.state.status != DecoderRecoveryStatus.RECOVERING
+        ) {
+            return false
+        }
+        recovery.pendingRetry = null
+        return true
+    }
+
+    private fun startRetry(retry: DecoderRetry): DecoderRetry {
+        val recovery = recoveryFor(retry.trackType)
         recovery.requiresConfirmation = false
         recovery.state = DecoderRecoveryState(
-            status = DecoderRecoveryStatus.RECOVERING,
-            trackType = trackType,
+            DecoderRecoveryStatus.RECOVERING,
+            retry.trackType,
         )
-        return DecoderRetry(
-            trackType = trackType,
-            mode = fallbackMode,
-        )
+        return retry
     }
 
     fun onDecoderInitialized(trackType: DecoderTrackType) {
         val recovery = recoveryFor(trackType = trackType)
-        if (recovery.state.status == DecoderRecoveryStatus.RECOVERING) {
+        if (recovery.pendingRetry == null &&
+            recovery.state.status == DecoderRecoveryStatus.RECOVERING
+        ) {
             recovery.state = DecoderRecoveryState()
         }
     }
@@ -104,33 +157,18 @@ internal data class DecoderRetry(val trackType: DecoderTrackType, val mode: Deco
 private class TrackRecovery {
     var state = DecoderRecoveryState()
     var requiresConfirmation = false
-    var fallbackModes: ArrayDeque<DecoderMode>? = null
-    var failedMode: DecoderMode? = null
+    val failedModes = mutableSetOf<DecoderMode>()
+    var lastWorkingMode: DecoderMode? = null
+    var pendingRetry: DecoderRetry? = null
 
     fun reset() {
         state = DecoderRecoveryState()
         requiresConfirmation = false
-        fallbackModes = null
-        failedMode = null
+        failedModes.clear()
+        lastWorkingMode = null
+        pendingRetry = null
     }
 }
 
-/**
- * 解码失败后的降级顺序：**一次只降一级**。
- *
- * 历史教训（TCL m7642 / Android 9 实测）：原来 AUTO 会一口气连试
- * HARDWARE → SOFTWARE → FFMPEG，同一部 4K 片源在 3 秒内被重建 3 次解码器。
- * 本机的 4K 硬解组件（`OMX.MS.DOLBY_VISION.Decoder` / `OMX.MS.HEVC.Decoder`）
- * 连续 configure/start 几次之后会彻底起不来 —— 之后连第一次播放都黑屏，
- * 只能重启电视恢复。
- *
- * 所以：AUTO 失败后直接给 SOFTWARE（AUTO 本来就包含硬解，再降 HARDWARE 等于
- * 对同一个硬解器再打一枪），每个片源最多两次尝试。宁可让用户手动换解码器，
- * 也不能把系统解码器打废。
- */
-private fun DecoderMode.fallbackModes(): List<DecoderMode> = when (this) {
-    DecoderMode.AUTO -> listOf(DecoderMode.SOFTWARE)
-    DecoderMode.HARDWARE -> listOf(DecoderMode.SOFTWARE)
-    DecoderMode.SOFTWARE -> listOf(DecoderMode.FFMPEG)
-    DecoderMode.FFMPEG -> emptyList()
-}
+private val DecoderMode.videoBackend: DecoderMode
+    get() = if (this == DecoderMode.AUTO) DecoderMode.HARDWARE else this

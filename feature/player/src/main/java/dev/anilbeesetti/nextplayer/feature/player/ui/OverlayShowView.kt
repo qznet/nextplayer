@@ -1,6 +1,7 @@
 package dev.anilbeesetti.nextplayer.feature.player.ui
 
 import android.content.res.Configuration
+import android.net.Uri
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.runtime.Composable
@@ -9,11 +10,11 @@ import androidx.media3.common.Player
 import androidx.media3.extractor.metadata.Chapter
 import dev.anilbeesetti.nextplayer.core.model.VideoContentScale
 import dev.anilbeesetti.nextplayer.feature.player.extensions.noRippleClickable
+import dev.anilbeesetti.nextplayer.feature.player.model.DecoderMode
 import dev.anilbeesetti.nextplayer.feature.player.state.SubtitleOptionsEvent
-import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.DecoderMode
 
 @Composable
-fun BoxScope.OverlayShowView(
+internal fun BoxScope.OverlayShowView(
     player: Player,
     overlayView: OverlayView?,
     videoDecoderMode: DecoderMode?,
@@ -21,14 +22,19 @@ fun BoxScope.OverlayShowView(
     videoContentScale: VideoContentScale,
     chapters: List<Chapter>,
     currentChapterIndex: Int,
+    renamedVideoTitles: Map<Uri, String>,
+    inlineActionCount: Int,
     onChapterSelected: (Chapter) -> Unit,
-    onDismiss: () -> Unit = {},
-    onVideoDecoderModeSelected: (DecoderMode) -> Unit = {},
-    onAudioDecoderModeSelected: (DecoderMode) -> Unit = {},
-    onSelectSubtitleClick: () -> Unit = {},
-    onSelectAudioClick: () -> Unit = {},
-    onSubtitleOptionEvent: (SubtitleOptionsEvent) -> Unit = {},
-    onVideoContentScaleChanged: (VideoContentScale) -> Unit = {},
+    onDismiss: () -> Unit,
+    onShowOverlay: (OverlayView) -> Unit,
+    onShare: (() -> Unit)?,
+    onRename: (() -> Unit)?,
+    onVideoDecoderModeSelected: (DecoderMode) -> Unit,
+    onAudioDecoderModeSelected: (DecoderMode) -> Unit,
+    onSelectSubtitleClick: () -> Unit,
+    onSelectAudioClick: () -> Unit,
+    onSubtitleOptionEvent: (SubtitleOptionsEvent) -> Unit,
+    onVideoContentScaleChanged: (VideoContentScale) -> Unit,
 ) {
     Box(
         modifier = Modifier
@@ -80,6 +86,23 @@ fun BoxScope.OverlayShowView(
     PlaylistView(
         show = overlayView == OverlayView.PLAYLIST,
         player = player,
+        renamedVideoTitles = renamedVideoTitles,
+    )
+
+    MoreOptionsView(
+        show = overlayView == OverlayView.MORE_OPTIONS || overlayView == OverlayView.PLAYBACK_STATS,
+        inlineActionCount = inlineActionCount,
+        player = player,
+        showingInfo = overlayView == OverlayView.PLAYBACK_STATS,
+        onOptionClick = onShowOverlay,
+        onShare = onShare,
+        onRename = onRename,
+        onInfo = if (player.currentMediaItem != null) {
+            { onShowOverlay(OverlayView.PLAYBACK_STATS) }
+        } else {
+            null
+        },
+        onDismissInfo = { onShowOverlay(OverlayView.MORE_OPTIONS) },
     )
 
     ChaptersView(
@@ -101,4 +124,6 @@ enum class OverlayView {
     VIDEO_CONTENT_SCALE,
     PLAYLIST,
     CHAPTERS,
+    MORE_OPTIONS,
+    PLAYBACK_STATS,
 }

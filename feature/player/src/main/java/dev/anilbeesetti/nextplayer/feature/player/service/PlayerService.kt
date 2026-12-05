@@ -6,15 +6,17 @@ import android.content.Intent
 import android.media.audiofx.LoudnessEnhancer
 import android.net.Uri
 import android.os.Bundle
-import android.util.Log
 import android.os.Handler
 import android.os.Looper
+import android.os.Process
+import android.util.Log
 import android.os.SystemClock
 import androidx.annotation.OptIn
 import androidx.core.net.toUri
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.BundleListRetriever
 import androidx.media3.common.C
+import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.MimeTypes
@@ -28,6 +30,9 @@ import androidx.media3.common.Timeline
 import androidx.media3.common.TrackSelectionParameters
 import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DataSourceBitmapLoader
+import androidx.media3.exoplayer.DecoderCounters
+import androidx.media3.exoplayer.DecoderReuseEvaluation
 import androidx.media3.exoplayer.ExoPlaybackException
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.analytics.AnalyticsListener
@@ -40,16 +45,16 @@ import androidx.media3.session.MediaSessionService
 import androidx.media3.session.SessionCommand
 import androidx.media3.session.SessionError
 import androidx.media3.session.SessionResult
+import androidx.media3.session.SizeLimitedBitmapLoader
 import coil3.ImageLoader
 import coil3.request.ImageRequest
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
 import dev.anilbeesetti.nextplayer.core.common.Logger
-import dev.anilbeesetti.nextplayer.core.common.extensions.deleteFiles
+import dev.anilbeesetti.nextplayer.core.common.di.DiQualifiers
 import dev.anilbeesetti.nextplayer.core.common.extensions.getFilenameFromUri
 import dev.anilbeesetti.nextplayer.core.common.extensions.getLocalSubtitles
 import dev.anilbeesetti.nextplayer.core.common.extensions.getPath
-import dev.anilbeesetti.nextplayer.core.common.extensions.subtitleCacheDir
 import dev.anilbeesetti.nextplayer.core.data.repository.MediaRepository
 import dev.anilbeesetti.nextplayer.core.data.repository.PreferencesRepository
 import dev.anilbeesetti.nextplayer.core.media.network.NetworkUri
@@ -66,8 +71,10 @@ import dev.anilbeesetti.nextplayer.feature.player.extensions.audioTrackIndex
 import dev.anilbeesetti.nextplayer.feature.player.extensions.copy
 import dev.anilbeesetti.nextplayer.feature.player.extensions.externalAudio
 import dev.anilbeesetti.nextplayer.feature.player.extensions.externalAudioIndex
+import dev.anilbeesetti.nextplayer.feature.player.extensions.ffmpegExtraction
 import dev.anilbeesetti.nextplayer.feature.player.extensions.getManuallySelectedTrackIndex
 import dev.anilbeesetti.nextplayer.feature.player.extensions.positionMs
+import dev.anilbeesetti.nextplayer.feature.player.extensions.reloadCurrentMediaItem
 import dev.anilbeesetti.nextplayer.feature.player.extensions.setExtras
 import dev.anilbeesetti.nextplayer.feature.player.extensions.setIsScrubbingModeEnabled
 import dev.anilbeesetti.nextplayer.feature.player.extensions.subtitleDelayMilliseconds
@@ -78,13 +85,16 @@ import dev.anilbeesetti.nextplayer.feature.player.extensions.uriToSubtitleConfig
 import dev.anilbeesetti.nextplayer.feature.player.extensions.videoDecoderMode
 import dev.anilbeesetti.nextplayer.feature.player.extensions.videoZoom
 import dev.anilbeesetti.nextplayer.feature.player.extensions.withExternalAudio
+import dev.anilbeesetti.nextplayer.feature.player.model.DecoderMode
 import dev.anilbeesetti.nextplayer.feature.player.model.DecoderTrackType
+import dev.anilbeesetti.nextplayer.feature.player.model.playerMode
 import dev.anilbeesetti.nextplayer.feature.player.service.audio.AudioDiag
 import dev.anilbeesetti.nextplayer.feature.player.service.audio.SpeedAwareRenderersFactory
 import dev.anilbeesetti.nextplayer.feature.player.service.audio.canDecodeAudioMime
+import dev.anilbeesetti.nextplayer.feature.player.utils.hasApiPosition
 import dev.anilbeesetti.nextplayer.feature.player.utils.isExplicitPlaylistItem
 import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.DecoderManager
-import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.DecoderMode
+import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.NextRenderersFactory
 import io.github.anilbeesetti.nextlib.media3ext.renderer.subtitleDelayMilliseconds
 import io.github.anilbeesetti.nextlib.media3ext.renderer.subtitleSpeed
 import io.github.anilbeesetti.nextlib.mediainfo.MediaInfoBuilder
@@ -92,6 +102,7 @@ import java.io.File
 import kotlin.math.abs
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -100,10 +111,10 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.guava.future
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.withContext
 import org.koin.android.ext.android.inject
+import org.koin.core.qualifier.named
 
 @OptIn(UnstableApi::class)
 class PlayerService : MediaSessionService() {
@@ -112,6 +123,7 @@ class PlayerService : MediaSessionService() {
         context =
             Dispatchers.Main + SupervisorJob(),
     )
+    private val applicationScope: CoroutineScope by inject(named(DiQualifiers.APPLICATION_SCOPE))
     private var mediaSession: MediaSession? = null
     private var artworkLoadJob: Job? = null
 
@@ -129,6 +141,10 @@ class PlayerService : MediaSessionService() {
     private val customCommands = CustomCommands.asSessionCommands()
 
     private var isMediaItemReady = false
+    private var pendingSourceReloadId: String? = null
+    private var playbackRequestGeneration = 0L
+    private var pendingMediaItemsRequest:
+        ListenableFuture<MediaSession.MediaItemsWithStartPosition>? = null
     private var pendingAudioSelection: Pair<String, Uri>? = null
 
     private var loudnessEnhancer: LoudnessEnhancer? = null
@@ -142,6 +158,11 @@ class PlayerService : MediaSessionService() {
     private var speedAudioFactory: SpeedAwareRenderersFactory? = null
     private val reselectHandler = Handler(Looper.getMainLooper())
     private val decoderRecoveryManager = DecoderRecoveryManager()
+    private var videoDecoderName: String? = null
+    private var audioDecoderName: String? = null
+    private var activeAudioMode: DecoderMode? = null
+    private var videoDecoderSelectionTimeMs: Long? = null
+    private var ffmpegReaderFailed = false
 
     // 音频管线切换（直通 <-> 解码）的状态。
     // 重选 = 临时禁用音轨类型，随后**必定**恢复（见 updateSpeedAudioMode 注释：
@@ -216,12 +237,12 @@ class PlayerService : MediaSessionService() {
             initializedTimestampMs: Long,
             initializationDurationMs: Long,
         ) {
+            videoDecoderName = decoderName
             Logger.logInfo(
                 tag = DECODER_LOG_TAG,
                 message = "Video decoder initialized with requested=${decoderManager.videoMode} " +
                     "as ${decoderManager.activeVideoMode}: $decoderName",
             )
-            decoderRecoveryManager.onDecoderInitialized(DecoderTrackType.VIDEO)
         }
 
         override fun onAudioDecoderInitialized(
@@ -230,12 +251,47 @@ class PlayerService : MediaSessionService() {
             initializedTimestampMs: Long,
             initializationDurationMs: Long,
         ) {
+            audioDecoderName = decoderName
+            activeAudioMode = decoderName.audioDecoderMode()
             Logger.logInfo(
                 tag = DECODER_LOG_TAG,
                 message = "Audio decoder initialized with requested=${decoderManager.audioMode} " +
-                    "as ${decoderManager.activeAudioMode}: $decoderName",
+                    "as $activeAudioMode: $decoderName",
             )
             decoderRecoveryManager.onDecoderInitialized(DecoderTrackType.AUDIO)
+        }
+
+        override fun onAudioInputFormatChanged(
+            eventTime: AnalyticsListener.EventTime,
+            format: Format,
+            decoderReuseEvaluation: DecoderReuseEvaluation?,
+        ) {
+            if (decoderReuseEvaluation != null &&
+                decoderReuseEvaluation.result != DecoderReuseEvaluation.REUSE_RESULT_NO
+            ) {
+                activeAudioMode = decoderReuseEvaluation.decoderName.audioDecoderMode()
+            }
+        }
+
+        override fun onVideoDecoderReleased(
+            eventTime: AnalyticsListener.EventTime,
+            decoderName: String,
+        ) {
+            videoDecoderName = null
+        }
+
+        override fun onAudioDecoderReleased(
+            eventTime: AnalyticsListener.EventTime,
+            decoderName: String,
+        ) {
+            audioDecoderName = null
+        }
+
+        override fun onAudioDisabled(
+            eventTime: AnalyticsListener.EventTime,
+            decoderCounters: DecoderCounters,
+        ) {
+            activeAudioMode = null
         }
 
         override fun onTracksChanged(eventTime: AnalyticsListener.EventTime, tracks: Tracks) {
@@ -279,6 +335,16 @@ class PlayerService : MediaSessionService() {
                 tag = DECODER_LOG_TAG,
                 message = "Rendered first frame with video=${decoderManager.activeVideoMode}",
             )
+            val player = mediaSession?.player ?: return
+            val mode = player.currentMediaItem?.videoDecoderBackend ?: return
+            val activeMode = decoderManager.activeVideoMode?.playerMode()
+            if (eventTime.timeline == player.currentTimeline &&
+                eventTime.windowIndex == player.currentMediaItemIndex &&
+                renderTimeMs >= (videoDecoderSelectionTimeMs ?: 0L) &&
+                (activeMode == DecoderMode.FFMPEG) == (mode == DecoderMode.FFMPEG)
+            ) {
+                decoderRecoveryManager.onVideoReady(mode)
+            }
         }
 
         override fun onPlayerError(
@@ -290,7 +356,7 @@ class PlayerService : MediaSessionService() {
                 message = "Player error with requestedVideo=${decoderManager.videoMode}, " +
                     "activeVideo=${decoderManager.activeVideoMode}, " +
                     "requestedAudio=${decoderManager.audioMode}, " +
-                    "activeAudio=${decoderManager.activeAudioMode}: ${error.message}",
+                    "activeAudio=$activeAudioMode: ${error.message}",
             )
             // 本机 logcat 取不到应用日志，错误必须落盘，否则只能看到最终 UI 文案
             AudioDiag.log(
@@ -342,7 +408,18 @@ class PlayerService : MediaSessionService() {
             stuckRecoveryCount = 0
             audioModeRetries = 0
             audioTrackDisabledByUs = false
-            restoreDecoderChoices(mediaItem = mediaItem)
+            val sourceReload =
+                mediaItem?.mediaId == pendingSourceReloadId && pendingSourceReloadId != null
+            if (sourceReload) {
+                pendingSourceReloadId = null
+            } else {
+                decoderRecoveryManager.onMediaItemChanged(
+                    audioMode = mediaItem?.mediaMetadata?.audioDecoderMode ?: DecoderMode.AUTO,
+                )
+                videoDecoderSelectionTimeMs = null
+                ffmpegReaderFailed = false
+            }
+            restoreDecoderChoices(mediaItem)
             isMediaItemReady = false
             loadArtworkForCurrentMediaItem()
             mediaItem?.mediaMetadata?.let { metadata ->
@@ -515,6 +592,9 @@ class PlayerService : MediaSessionService() {
                     playbackState == Player.STATE_IDLE &&
                         player?.mediaItemCount == 0
                     )
+            if (playbackState == Player.STATE_READY) {
+                decoderRecoveryManager.onDecoderInitialized(DecoderTrackType.VIDEO)
+            }
             if (shouldResetTrackSelectionParameters) {
                 mediaSession?.player?.trackSelectionParameters = TrackSelectionParameters.DEFAULT
             }
@@ -536,15 +616,31 @@ class PlayerService : MediaSessionService() {
                     "non-decoder player error: code=${error.errorCodeName} msg=${error.message}",
                     error,
                 )
+            }
+            val item = mediaSession?.player?.currentMediaItem
+            val primaryParserError = item != null &&
+                item.copy(videoDecoderMode = DecoderMode.HW_PLUS).usesFfmpegExtractor &&
+                item.hasPrimaryParserError(error)
+            val trackType = when {
+                error.isDecoderFailure -> error.decoderTrackType()
+                primaryParserError -> DecoderTrackType.VIDEO
+                else -> null
+            }
+            val rejectedFfmpegReader = primaryParserError && item?.usesFfmpegExtractor == true
+            if (rejectedFfmpegReader) ffmpegReaderFailed = true
+            if (trackType == null) {
                 decoderRecoveryManager.onNonDecoderError()
+                publishDecoderState()
                 return
             }
-
-            val trackType = error.decoderTrackType() ?: run {
-                decoderRecoveryManager.onNonDecoderError()
-                return
-            }
-            handleDecoderFailure(trackType = trackType)
+            handleDecoderFailure(
+                trackType = trackType,
+                retrySoftwareReader =
+                    rejectedFfmpegReader && item?.videoDecoderBackend == DecoderMode.FFMPEG,
+                initializing =
+                    error.errorCode == PlaybackException.ERROR_CODE_DECODER_INIT_FAILED ||
+                        !isMediaItemReady,
+            )
         }
 
         override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
@@ -741,6 +837,21 @@ class PlayerService : MediaSessionService() {
                 ?: return@future SessionResult(SessionError.ERROR_BAD_VALUE)
 
             when (command) {
+                CustomCommands.GET_PLAYBACK_STATS -> {
+                    if (controller.uid != Process.myUid()) {
+                        return@future SessionResult(SessionError.ERROR_PERMISSION_DENIED)
+                    }
+                    val player = session.player as? ExoPlayer
+                        ?: return@future SessionResult(SessionError.ERROR_INVALID_STATE)
+                    return@future SessionResult(
+                        SessionResult.RESULT_SUCCESS,
+                        player.playbackStats(
+                            videoDecoderName,
+                            audioDecoderName,
+                        ),
+                    )
+                }
+
                 CustomCommands.ADD_SUBTITLE_TRACK -> {
                     val subtitleUri = args.getString(CustomCommands.SUBTITLE_TRACK_URI_KEY)?.toUri()
                         ?: return@future SessionResult(SessionError.ERROR_BAD_VALUE)
@@ -903,7 +1014,12 @@ class PlayerService : MediaSessionService() {
                     decoderRecoveryManager.onUserSelection(
                         DecoderTrackType.VIDEO,
                         mode = mode,
+                        effectiveMode = player.currentMediaItem?.withVideoDecoder(
+                            mode,
+                            useFfmpegForSoftware = !ffmpegReaderFailed,
+                        )?.videoDecoderBackend ?: mode,
                     )
+                    videoDecoderSelectionTimeMs = SystemClock.elapsedRealtime()
                     selectDecoder(
                         DecoderTrackType.VIDEO,
                         mode = mode,
@@ -942,8 +1058,7 @@ class PlayerService : MediaSessionService() {
                 CustomCommands.TRY_DECODER_FALLBACK -> {
                     val retry = decoderRecoveryManager.confirmFallback()
                         ?: return@future SessionResult(SessionResult.RESULT_ERROR_INVALID_STATE)
-                    if (!retryDecoderWith(retry = retry)) {
-                        decoderRecoveryManager.onNonDecoderError()
+                    if (!retryDecoderWith(retry)) {
                         return@future SessionResult(SessionResult.RESULT_ERROR_INVALID_STATE)
                     }
                     return@future SessionResult(SessionResult.RESULT_SUCCESS)
@@ -1002,8 +1117,6 @@ class PlayerService : MediaSessionService() {
 
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? =
         mediaSession
-
-    private var playbackRequestGeneration = 0L
 
     private suspend fun startBackgroundPlayback(
         session: MediaSession,
@@ -1576,6 +1689,16 @@ class PlayerService : MediaSessionService() {
                 this,
                 player,
             ).apply {
+                // Some Android 15 ROMs recycle shared artwork when resizing it above 500px.
+                setBitmapLoader(
+                    SizeLimitedBitmapLoader(
+                        DataSourceBitmapLoader.Builder(this@PlayerService)
+                            .setMaximumOutputDimension(MAX_SESSION_ARTWORK_SIZE * 2 - 1)
+                            .build(),
+                        MAX_SESSION_ARTWORK_SIZE,
+                        false,
+                    ),
+                )
                 setSessionActivity(
                     PendingIntent.getActivity(
                         this@PlayerService,
@@ -1653,10 +1776,8 @@ class PlayerService : MediaSessionService() {
             release()
             mediaSession = null
         }
-        subtitleCacheDir.deleteFiles()
-        // Drop the network connection before the scope dies, so a share isn't held open for the
-        // lifetime of the process after playback ends.
-        runBlocking { dataSourceFactory.release() }
+        // Queue release before a new service can open another connection.
+        applicationScope.launch(start = CoroutineStart.UNDISPATCHED) { dataSourceFactory.release() }
         serviceScope.cancel()
     }
 
@@ -1705,12 +1826,17 @@ class PlayerService : MediaSessionService() {
 
                 val existingSubConfigurations =
                     mediaItem.localConfiguration?.subtitleConfigurations ?: emptyList()
-                val subConfigurations = (localSubs + externalSubs).map { subtitleUri ->
-                    uriToSubtitleConfiguration(
-                        uri = subtitleUri,
-                        subtitleEncoding = playerPreferences.subtitleTextEncoding,
-                    )
-                }
+                val subConfigurations = (localSubs + externalSubs)
+                    .filterNot { uri ->
+                        // The configuration ID keeps the original URI if encoding conversion changed it.
+                        existingSubConfigurations.any { it.uri == uri || it.id == uri.toString() }
+                    }
+                    .map { subtitleUri ->
+                        uriToSubtitleConfiguration(
+                            uri = subtitleUri,
+                            subtitleEncoding = playerPreferences.subtitleTextEncoding,
+                        )
+                    }
 
                 // Local items get a placeholder now and their real artwork in the background;
                 // network items have no thumbnail to extract, so keep any supplied artwork.
@@ -1752,6 +1878,7 @@ class PlayerService : MediaSessionService() {
                                 subtitleSpeed = subtitleSpeed,
                                 videoDecoderMode = mediaItem.mediaMetadata.videoDecoderMode,
                                 audioDecoderMode = mediaItem.mediaMetadata.audioDecoderMode,
+                                ffmpegExtraction = mediaItem.mediaMetadata.ffmpegExtraction,
                             )
                         }.build(),
                     )
@@ -1766,11 +1893,19 @@ class PlayerService : MediaSessionService() {
         session.sessionExtras = Bundle(session.sessionExtras).apply {
             putString(
                 CustomCommands.VIDEO_DECODER_MODE_KEY,
-                decoderManager.activeVideoMode?.name,
+                decoderManager.activeVideoMode?.playerMode()?.let {
+                    if (it == DecoderMode.HARDWARE &&
+                        session.player.currentMediaItem?.usesFfmpegExtractor == true
+                    ) {
+                        DecoderMode.HW_PLUS
+                    } else {
+                        it
+                    }
+                }?.name,
             )
             putString(
                 CustomCommands.AUDIO_DECODER_MODE_KEY,
-                decoderManager.activeAudioMode?.name,
+                activeAudioMode?.name,
             )
             putString(
                 CustomCommands.DECODER_RECOVERY_STATUS_KEY,
@@ -1789,8 +1924,18 @@ class PlayerService : MediaSessionService() {
 
     private fun retryDecoderWith(retry: DecoderRetry): Boolean {
         val player = mediaSession?.player as? ExoPlayer ?: return false
+        if (player.currentMediaItem == null ||
+            !decoderRecoveryManager.takeRetry(retry)
+        ) {
+            return false
+        }
         val shouldPrepare = player.playerError != null
-        // 自动降级不写回片源，避免一次偶发失败被永久保存
+        // 自动降级不写回片源，避免一次偶发失败被永久保存（见 selectDecoder 的 persist=false）
+        if (retry.trackType == DecoderTrackType.VIDEO &&
+            player.currentPosition in 1L until DECODER_RESTART_WINDOW_MS
+        ) {
+            player.seekTo(0)
+        }
         selectDecoder(
             retry.trackType,
             retry.mode,
@@ -1863,20 +2008,39 @@ class PlayerService : MediaSessionService() {
         handleDecoderFailure(trackType = trackType)
     }
 
-    private fun handleDecoderFailure(trackType: DecoderTrackType) {
+    private fun handleDecoderFailure(
+        trackType: DecoderTrackType,
+        initializing: Boolean = false,
+        retrySoftwareReader: Boolean = false,
+    ) {
+        val item = mediaSession?.player?.currentMediaItem ?: return
         val mode = when (trackType) {
-            DecoderTrackType.VIDEO -> decoderManager.videoMode
-            DecoderTrackType.AUDIO -> decoderManager.audioMode
+            DecoderTrackType.VIDEO -> item.videoDecoderBackend
+            DecoderTrackType.AUDIO -> item.mediaMetadata.audioDecoderMode ?: DecoderMode.AUTO
         }
+        val recentVideoSelection = videoDecoderSelectionTimeMs?.let {
+            SystemClock.elapsedRealtime() - it < DECODER_RESTART_WINDOW_MS
+        } == true
         val retry = decoderRecoveryManager.onDecoderFailure(
             trackType = trackType,
             mode = mode,
+            requestedMode = if (trackType ==
+                DecoderTrackType.VIDEO
+            ) {
+                item.mediaMetadata.videoDecoderMode ?: mode
+            } else {
+                mode
+            },
+            // shortcut: use source eligibility until NextLib exposes native codec compatibility.
+            retrySoftwareReader = retrySoftwareReader,
+            canTryHwPlus = trackType == DecoderTrackType.VIDEO && !ffmpegReaderFailed &&
+                item.copy(videoDecoderMode = DecoderMode.HW_PLUS).usesFfmpegExtractor,
+            showConfirmation =
+                trackType == DecoderTrackType.AUDIO || initializing || recentVideoSelection,
         )
         publishDecoderState()
         if (retry == null) return
-        serviceScope.launch {
-            if (!retryDecoderWith(retry = retry)) decoderRecoveryManager.onNonDecoderError()
-        }
+        serviceScope.launch { retryDecoderWith(retry) }
     }
 
     /**
@@ -1892,39 +2056,64 @@ class PlayerService : MediaSessionService() {
         persist: Boolean = true,
     ) {
         when (trackType) {
-            DecoderTrackType.VIDEO -> decoderManager.selectVideoDecoder(mode = mode)
-            DecoderTrackType.AUDIO -> decoderManager.selectAudioDecoder(mode = mode)
+            DecoderTrackType.VIDEO -> decoderManager.selectVideoDecoder(
+                mode = (
+                    if (mode ==
+                        DecoderMode.AUTO
+                    ) {
+                        DecoderMode.HARDWARE
+                    } else {
+                        mode
+                    }
+                    ).systemDecoderMode,
+            )
+
+            DecoderTrackType.AUDIO -> decoderManager.selectAudioDecoder(
+                mode = mode.systemDecoderMode,
+            )
         }
+        // [persist]=false（自动降级）沿用本 fork 语义：只切 nextlib 解码器，不写回片源，
+        // 避免一次偶发失败被永久保存。上游的 withVideoDecoder/reloadSource 只在用户显式
+        // 选解码器（persist=true）时启用，以保留 HW+ / FFmpeg extractor 切换能力。
         if (persist) {
             val player = mediaSession?.player
             val mediaItem = player?.currentMediaItem
             if (mediaItem != null) {
                 val updatedItem = when (trackType) {
-                    DecoderTrackType.VIDEO -> mediaItem.copy(videoDecoderMode = mode)
+                    DecoderTrackType.VIDEO -> mediaItem.withVideoDecoder(
+                        mode,
+                        useFfmpegForSoftware = !ffmpegReaderFailed,
+                    )
+
                     DecoderTrackType.AUDIO -> mediaItem.copy(audioDecoderMode = mode)
                 }
-                player.replaceMediaItem(
-                    player.currentMediaItemIndex,
-                    updatedItem,
-                )
+                if (trackType == DecoderTrackType.VIDEO &&
+                    mediaItem.usesFfmpegExtractor != updatedItem.usesFfmpegExtractor
+                ) {
+                    reloadSource(updatedItem)
+                } else {
+                    player.replaceMediaItem(
+                        player.currentMediaItemIndex,
+                        updatedItem,
+                    )
+                }
             }
         } else {
             AudioDiag.log("decoder fallback: $trackType -> $mode (not persisted)")
         }
+        }
         publishDecoderState()
+    }
+
+    private fun reloadSource(item: MediaItem) {
+        val player = mediaSession?.player ?: return
+        pendingSourceReloadId = item.mediaId
+        player.reloadCurrentMediaItem(item)
     }
 
     private fun restoreDecoderChoices(mediaItem: MediaItem?) {
         val videoMode = mediaItem?.mediaMetadata?.videoDecoderMode ?: DecoderMode.AUTO
         val audioMode = mediaItem?.mediaMetadata?.audioDecoderMode ?: DecoderMode.AUTO
-        decoderRecoveryManager.onUserSelection(
-            DecoderTrackType.VIDEO,
-            mode = videoMode,
-        )
-        decoderRecoveryManager.onUserSelection(
-            DecoderTrackType.AUDIO,
-            mode = audioMode,
-        )
         selectDecoder(
             DecoderTrackType.VIDEO,
             mode = videoMode,
@@ -2047,7 +2236,9 @@ private val DecoderTrackType.mediaTrackType: Int
         DecoderTrackType.AUDIO -> C.TRACK_TYPE_AUDIO
     }
 
+private const val DECODER_RESTART_WINDOW_MS = 5_000L
 private const val DECODER_LOG_TAG = "Decoder"
+private const val MAX_SESSION_ARTWORK_SIZE = 500
 
 /** 判定"还在 1 倍速"的容差；与 JustPlus.Player 取值一致。 */
 private const val SPEED_UNITY_EPSILON = 0.005f
@@ -2174,3 +2365,7 @@ private val REMOTE_SCHEMES = setOf(
     "https",
     "rtsp",
 )
+
+// Vendor MediaCodec decoders can omit both acceleration flags.
+internal fun String.audioDecoderMode(): DecoderMode =
+    if (startsWith("ffmpeg")) DecoderMode.FFMPEG else DecoderMode.HARDWARE
