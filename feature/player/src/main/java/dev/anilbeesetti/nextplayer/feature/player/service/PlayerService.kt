@@ -2101,7 +2101,6 @@ class PlayerService : MediaSessionService() {
         } else {
             AudioDiag.log("decoder fallback: $trackType -> $mode (not persisted)")
         }
-        }
         publishDecoderState()
     }
 
