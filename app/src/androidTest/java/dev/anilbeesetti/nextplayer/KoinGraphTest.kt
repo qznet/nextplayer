@@ -110,6 +110,8 @@ class KoinGraphTest {
                         playInBackground = {},
                         setVideoDecoderMode = {},
                         setAudioDecoderMode = {},
+                        setHdrEnabled = {},
+                        setDolbyVisionConversion = {},
                         tryDecoderFallback = {},
                         requestRename = {},
                     ),

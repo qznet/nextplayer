@@ -35,6 +35,11 @@ internal fun BoxScope.OverlayShowView(
     onSelectAudioClick: () -> Unit,
     onSubtitleOptionEvent: (SubtitleOptionsEvent) -> Unit,
     onVideoContentScaleChanged: (VideoContentScale) -> Unit,
+    hdrEnabled: Boolean = false,
+    hdrSwitchInProgress: Boolean = false,
+    onHdrEnabledChange: ((Boolean) -> Unit)? = null,
+    dolbyVisionConversion: Boolean? = null,
+    onDolbyVisionConversionChange: (Boolean) -> Unit = {},
 ) {
     Box(
         modifier = Modifier
@@ -103,6 +108,11 @@ internal fun BoxScope.OverlayShowView(
             null
         },
         onDismissInfo = { onShowOverlay(OverlayView.MORE_OPTIONS) },
+        hdrEnabled = hdrEnabled,
+        hdrSwitchInProgress = hdrSwitchInProgress,
+        onHdrEnabledChange = onHdrEnabledChange,
+        dolbyVisionConversion = dolbyVisionConversion,
+        onDolbyVisionConversionChange = onDolbyVisionConversionChange,
     )
 
     ChaptersView(

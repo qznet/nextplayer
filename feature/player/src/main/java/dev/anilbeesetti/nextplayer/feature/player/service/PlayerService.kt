@@ -2,15 +2,19 @@ package dev.anilbeesetti.nextplayer.feature.player.service
 
 import android.app.PendingIntent
 import android.content.ContentResolver
+import android.content.Context
 import android.content.Intent
+import android.hardware.display.DisplayManager
 import android.media.audiofx.LoudnessEnhancer
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.Process
 import android.util.Log
 import android.os.SystemClock
+import android.view.Display
 import androidx.annotation.OptIn
 import androidx.core.net.toUri
 import androidx.media3.common.AudioAttributes
@@ -35,9 +39,17 @@ import androidx.media3.exoplayer.DecoderCounters
 import androidx.media3.exoplayer.DecoderReuseEvaluation
 import androidx.media3.exoplayer.ExoPlaybackException
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.ForwardingRenderer
+import androidx.media3.exoplayer.Renderer
 import androidx.media3.exoplayer.analytics.AnalyticsListener
+import androidx.media3.exoplayer.mediacodec.MediaCodecAdapter
+import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.source.MediaSource
+import androidx.media3.exoplayer.source.SampleStream
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
+import androidx.media3.exoplayer.video.MediaCodecVideoRenderer
+import androidx.media3.exoplayer.video.VideoRendererEventListener
 import androidx.media3.session.CommandButton
 import androidx.media3.session.CommandButton.ICON_UNDEFINED
 import androidx.media3.session.MediaSession
@@ -65,6 +77,8 @@ import dev.anilbeesetti.nextplayer.core.model.Resume
 import dev.anilbeesetti.nextplayer.core.ui.R as coreUiR
 import dev.anilbeesetti.nextplayer.feature.player.PlayerActivity
 import dev.anilbeesetti.nextplayer.feature.player.R
+import dev.anilbeesetti.nextplayer.feature.player.dolbyvision.canConvertDolbyVisionToHdr10Plus
+import dev.anilbeesetti.nextplayer.feature.player.dolbyvision.hasNativeHdr10Plus
 import dev.anilbeesetti.nextplayer.feature.player.extensions.addAdditionalSubtitleConfiguration
 import dev.anilbeesetti.nextplayer.feature.player.extensions.audioDecoderMode
 import dev.anilbeesetti.nextplayer.feature.player.extensions.audioTrackIndex
@@ -87,7 +101,9 @@ import dev.anilbeesetti.nextplayer.feature.player.extensions.videoZoom
 import dev.anilbeesetti.nextplayer.feature.player.extensions.withExternalAudio
 import dev.anilbeesetti.nextplayer.feature.player.model.DecoderMode
 import dev.anilbeesetti.nextplayer.feature.player.model.DecoderTrackType
+import dev.anilbeesetti.nextplayer.feature.player.model.VideoDynamicRange
 import dev.anilbeesetti.nextplayer.feature.player.model.playerMode
+import dev.anilbeesetti.nextplayer.feature.player.model.videoDynamicRange
 import dev.anilbeesetti.nextplayer.feature.player.service.audio.AudioDiag
 import dev.anilbeesetti.nextplayer.feature.player.service.audio.SpeedAwareRenderersFactory
 import dev.anilbeesetti.nextplayer.feature.player.service.audio.canDecodeAudioMime
@@ -161,6 +177,28 @@ class PlayerService : MediaSessionService() {
     private var videoDecoderName: String? = null
     private var audioDecoderName: String? = null
     private var activeAudioMode: DecoderMode? = null
+    private val hdrToneMapping = HdrToneMapping(::publishDecoderState)
+    private var pendingHdrSwitch: PendingHdrSwitch? = null
+
+    @Volatile
+    private var convertDolbyVision = false
+
+    @Volatile
+    private var playbackDisplayId = Display.DEFAULT_DISPLAY
+    private var lastPlaybackHdrSupport: PlaybackHdrSupport? = null
+
+    private data class PlaybackHdrSupport(val pq: Boolean, val hdr10PlusFallback: Boolean)
+
+    private class PendingHdrSwitch(
+        val sourceRange: VideoDynamicRange,
+        val outputRange: VideoDynamicRange?,
+        val canToggleHdr: Boolean,
+        val canConvertDolbyVision: Boolean,
+        val previousWindowUid: Any? = null,
+        val startedAtMs: Long = SystemClock.elapsedRealtime(),
+        var decoderInitializedAtMs: Long? = null,
+        var renderedFrame: Boolean = false,
+    )
     private var videoDecoderSelectionTimeMs: Long? = null
     private var ffmpegReaderFailed = false
 
@@ -243,6 +281,11 @@ class PlayerService : MediaSessionService() {
                 message = "Video decoder initialized with requested=${decoderManager.videoMode} " +
                     "as ${decoderManager.activeVideoMode}: $decoderName",
             )
+            pendingHdrSwitch?.let { pending ->
+                if (initializedTimestampMs >= pending.startedAtMs) {
+                    pending.decoderInitializedAtMs = initializedTimestampMs
+                }
+            }
         }
 
         override fun onAudioDecoderInitialized(
@@ -336,6 +379,25 @@ class PlayerService : MediaSessionService() {
                 message = "Rendered first frame with video=${decoderManager.activeVideoMode}",
             )
             val player = mediaSession?.player ?: return
+            pendingHdrSwitch?.let { pending ->
+                val windowUid = pending.previousWindowUid
+                val renderedNewOutput = if (windowUid == null) {
+                    val initializedAtMs = pending.decoderInitializedAtMs
+                    initializedAtMs != null && renderTimeMs >= initializedAtMs &&
+                        eventTime.windowIndex == player.currentMediaItemIndex
+                } else {
+                    // The replacement source can reuse the decoder.
+                    val renderedWindowUid = eventTime.timeline.windowUidAt(eventTime.windowIndex)
+                    val currentWindowUid =
+                        player.currentTimeline.windowUidAt(player.currentMediaItemIndex)
+                    renderedWindowUid != null && renderedWindowUid != windowUid &&
+                        renderedWindowUid == currentWindowUid &&
+                        renderTimeMs >= pending.startedAtMs
+                }
+                if (renderedNewOutput) {
+                    pending.renderedFrame = true
+                }
+            }
             val mode = player.currentMediaItem?.videoDecoderBackend ?: return
             val activeMode = decoderManager.activeVideoMode?.playerMode()
             if (eventTime.timeline == player.currentTimeline &&
@@ -410,9 +472,9 @@ class PlayerService : MediaSessionService() {
             audioTrackDisabledByUs = false
             val sourceReload =
                 mediaItem?.mediaId == pendingSourceReloadId && pendingSourceReloadId != null
-            if (sourceReload) {
-                pendingSourceReloadId = null
-            } else {
+            pendingSourceReloadId = null
+            if (!sourceReload) {
+                pendingHdrSwitch = null
                 decoderRecoveryManager.onMediaItemChanged(
                     audioMode = mediaItem?.mediaMetadata?.audioDecoderMode ?: DecoderMode.AUTO,
                 )
@@ -429,8 +491,12 @@ class PlayerService : MediaSessionService() {
                     playerSpecificSubtitleSpeed = metadata.subtitleSpeed ?: 1f
                 }
 
-                metadata.positionMs?.takeIf { playerPreferences.resume == Resume.YES }?.let {
-                    mediaSession?.player?.seekTo(it)
+                if (!sourceReload) {
+                    metadata.positionMs?.takeIf {
+                        mediaItem.hasApiPosition || playerPreferences.resume == Resume.YES
+                    }?.let {
+                        mediaSession?.player?.seekTo(it)
+                    }
                 }
             }
         }
@@ -596,6 +662,7 @@ class PlayerService : MediaSessionService() {
                 decoderRecoveryManager.onDecoderInitialized(DecoderTrackType.VIDEO)
             }
             if (shouldResetTrackSelectionParameters) {
+                pendingHdrSwitch = null
                 mediaSession?.player?.trackSelectionParameters = TrackSelectionParameters.DEFAULT
             }
 
@@ -617,10 +684,19 @@ class PlayerService : MediaSessionService() {
                     error,
                 )
             }
-            val item = mediaSession?.player?.currentMediaItem
+            pendingHdrSwitch = null
+            val player = mediaSession?.player
+            val item = player?.currentMediaItem
             val primaryParserError = item != null &&
                 item.copy(videoDecoderMode = DecoderMode.HW_PLUS).usesFfmpegExtractor &&
                 item.hasPrimaryParserError(error)
+            if (primaryParserError && item != null && !item.usesFfmpegExtractor &&
+                !ffmpegReaderFailed && item.mediaMetadata.videoDecoderMode == DecoderMode.FFMPEG
+            ) {
+                reloadSource(item.copy(ffmpegExtraction = true))
+                player.prepare()
+                return
+            }
             val trackType = when {
                 error.isDecoderFailure -> error.decoderTrackType()
                 primaryParserError -> DecoderTrackType.VIDEO
@@ -1006,24 +1082,129 @@ class PlayerService : MediaSessionService() {
                     )
                 }
 
+                CustomCommands.SET_HDR_ENABLED -> {
+                    val player = mediaSession?.player as? ExoPlayer
+                        ?: return@future SessionResult(SessionResult.RESULT_ERROR_INVALID_STATE)
+                    val sourceRange = player.videoFormat?.videoDynamicRange()
+                    if (Build.VERSION.SDK_INT < 31 ||
+                        decoderManager.activeVideoMode?.playerMode() == DecoderMode.FFMPEG ||
+                        sourceRange == null ||
+                        sourceRange == VideoDynamicRange.SDR ||
+                        !args.containsKey(CustomCommands.HDR_ENABLED_KEY)
+                    ) {
+                        return@future SessionResult(SessionResult.RESULT_ERROR_BAD_VALUE)
+                    }
+                    if (pendingHdrSwitch != null ||
+                        C.TRACK_TYPE_VIDEO in player.trackSelectionParameters.disabledTrackTypes
+                    ) {
+                        return@future SessionResult(SessionResult.RESULT_ERROR_INVALID_STATE)
+                    }
+                    val enabled = args.getBoolean(CustomCommands.HDR_ENABLED_KEY)
+                    if (hdrToneMapping.hdrEnabled != enabled) {
+                        pendingHdrSwitch = PendingHdrSwitch(
+                            sourceRange = sourceRange,
+                            outputRange = hdrToneMapping.outputRange,
+                            canToggleHdr = true,
+                            canConvertDolbyVision = supportsDolbyVisionConversion(
+                                player.currentMediaItem,
+                                player.videoFormat,
+                            ),
+                        )
+                        hdrToneMapping.setHdrEnabled(enabled)
+                        restartVideoForHdrSwitch(player)
+                        publishDecoderState()
+                    }
+                    return@future SessionResult(SessionResult.RESULT_SUCCESS)
+                }
+
+                CustomCommands.SET_PLAYBACK_DISPLAY -> {
+                    if (controller.uid != Process.myUid()) {
+                        return@future SessionResult(SessionError.ERROR_PERMISSION_DENIED)
+                    }
+                    val previousSupport = lastPlaybackHdrSupport ?: playbackHdrSupport()
+                    playbackDisplayId = args.getInt(
+                        CustomCommands.PLAYBACK_DISPLAY_ID_KEY,
+                        Display.DEFAULT_DISPLAY,
+                    )
+                    val support = playbackHdrSupport()
+                    lastPlaybackHdrSupport = support
+                    val player = session.player as? ExoPlayer
+                    val item = player?.currentMediaItem
+                    val probeChanged = previousSupport.pq != support.pq
+                    val conversionChanged = convertDolbyVision &&
+                        previousSupport.hdr10PlusFallback != support.hdr10PlusFallback
+                    if ((probeChanged || conversionChanged) &&
+                        item?.supportsDolbyVisionConversion == true
+                    ) {
+                        reloadSource(item)
+                    }
+                    publishDecoderState()
+                    return@future SessionResult(SessionResult.RESULT_SUCCESS)
+                }
+
+                CustomCommands.SET_DOLBY_VISION_CONVERSION -> {
+                    val player = mediaSession?.player as? ExoPlayer
+                        ?: return@future SessionResult(SessionResult.RESULT_ERROR_INVALID_STATE)
+                    val item = player.currentMediaItem
+                        ?: return@future SessionResult(SessionResult.RESULT_ERROR_INVALID_STATE)
+                    if (pendingHdrSwitch != null) {
+                        return@future SessionResult(SessionResult.RESULT_ERROR_INVALID_STATE)
+                    }
+                    val format = player.videoFormat
+                    if (format == null || !supportsDolbyVisionConversion(
+                            item,
+                            format,
+                        ) ||
+                        !args.containsKey(CustomCommands.DOLBY_VISION_CONVERSION_KEY)
+                    ) {
+                        return@future SessionResult(SessionResult.RESULT_ERROR_BAD_VALUE)
+                    }
+                    val enabled = args.getBoolean(CustomCommands.DOLBY_VISION_CONVERSION_KEY)
+                    if (convertDolbyVision != enabled) {
+                        val windowUid = player.currentTimeline.windowUidAt(
+                            player.currentMediaItemIndex,
+                        )
+                            ?: return@future SessionResult(
+                                SessionResult.RESULT_ERROR_INVALID_STATE,
+                            )
+                        val sourceRange = format.videoDynamicRange()
+                        val outputRange = hdrToneMapping.outputRange
+                        pendingHdrSwitch = PendingHdrSwitch(
+                            sourceRange = sourceRange,
+                            outputRange = outputRange,
+                            canToggleHdr = canToggleHdr(
+                                sourceRange,
+                                outputRange,
+                            ),
+                            canConvertDolbyVision = true,
+                            previousWindowUid = windowUid,
+                        )
+                        convertDolbyVision = enabled
+                        publishDecoderState()
+                        reloadSource(item)
+                    }
+                    return@future SessionResult(SessionResult.RESULT_SUCCESS)
+                }
+
                 CustomCommands.SET_VIDEO_DECODER_MODE -> {
                     val mode = args.decoderMode(CustomCommands.VIDEO_DECODER_MODE_KEY)
                         ?: return@future SessionResult(SessionResult.RESULT_ERROR_BAD_VALUE)
                     val player = mediaSession?.player as? ExoPlayer
                         ?: return@future SessionResult(SessionResult.RESULT_ERROR_INVALID_STATE)
+                    pendingHdrSwitch = null
                     decoderRecoveryManager.onUserSelection(
                         DecoderTrackType.VIDEO,
                         mode = mode,
-                        effectiveMode = player.currentMediaItem?.withVideoDecoder(
-                            mode,
-                            useFfmpegForSoftware = !ffmpegReaderFailed,
-                        )?.videoDecoderBackend ?: mode,
+                        effectiveMode = player.currentMediaItem?.withServiceVideoDecoder(mode)
+                            ?.videoDecoderBackend ?: mode,
                     )
                     videoDecoderSelectionTimeMs = SystemClock.elapsedRealtime()
+                    val shouldPrepare = player.playerError != null
                     selectDecoder(
                         DecoderTrackType.VIDEO,
                         mode = mode,
                     )
+                    if (shouldPrepare) player.prepare()
                     serviceScope.launch {
                         handleUnsupportedTrack(
                             player.currentTracks,
@@ -1042,10 +1223,12 @@ class PlayerService : MediaSessionService() {
                         DecoderTrackType.AUDIO,
                         mode = mode,
                     )
+                    val shouldPrepare = player.playerError != null
                     selectDecoder(
                         DecoderTrackType.AUDIO,
                         mode = mode,
                     )
+                    if (shouldPrepare) player.prepare()
                     serviceScope.launch {
                         handleUnsupportedTrack(
                             player.currentTracks,
@@ -1641,7 +1824,6 @@ class PlayerService : MediaSessionService() {
             AudioDiag.log("speed audio mode: passthrough with platform speed")
         }
         speedAudioFactory = renderersFactory
-
         trackSelector = DefaultTrackSelector(applicationContext).apply {
             setParameters(
                 buildUponParameters()
@@ -1656,10 +1838,16 @@ class PlayerService : MediaSessionService() {
             .setTrackSelector(trackSelector)
             .setMediaSourceFactory(
                 ExternalAudioMediaSourceFactory(
-                    DefaultMediaSourceFactory(
-                        applicationContext,
-                    ).setDataSourceFactory(dataSourceFactory),
-                ),
+                    ApiMediaSourceFactory(
+                        context = applicationContext,
+                        dataSourceFactory = dataSourceFactory,
+                        applyEmbeddedStyles = { playerPreferences.applyEmbeddedStyles },
+                        convertDolbyVision = { convertDolbyVision && supportsHdr10PlusFallback() },
+                        probeDolbyVision = { playbackHdrSupport().pq },
+                        onNativeHdr10PlusDetected = {
+                            serviceScope.launch { publishDecoderState() }
+                        },
+                    ),                ),
             )
             .setAudioAttributes(
                 AudioAttributes.Builder()
@@ -1861,6 +2049,8 @@ class PlayerService : MediaSessionService() {
                 val subtitleSpeed =
                     mediaItem.mediaMetadata.subtitleSpeed ?: videoState?.subtitleSpeed
 
+                val preferProgramStreamReader = mediaItem.prefersProgramStreamReader()
+
                 mediaItem.buildUpon().apply {
                     setSubtitleConfigurations(existingSubConfigurations + subConfigurations)
                     setMediaMetadata(
@@ -1878,7 +2068,8 @@ class PlayerService : MediaSessionService() {
                                 subtitleSpeed = subtitleSpeed,
                                 videoDecoderMode = mediaItem.mediaMetadata.videoDecoderMode,
                                 audioDecoderMode = mediaItem.mediaMetadata.audioDecoderMode,
-                                ffmpegExtraction = mediaItem.mediaMetadata.ffmpegExtraction,
+                                ffmpegExtraction = mediaItem.mediaMetadata.ffmpegExtraction ||
+                                    preferProgramStreamReader,
                             )
                         }.build(),
                     )
@@ -1887,10 +2078,124 @@ class PlayerService : MediaSessionService() {
         }.awaitAll()
     }
 
+    private fun restartVideoForHdrSwitch(player: ExoPlayer) {
+        if (player.playbackState != Player.STATE_READY ||
+            !player.isCurrentMediaItemSeekable ||
+            !player.currentTracks.isTypeSelected(C.TRACK_TYPE_AUDIO)
+        ) {
+            player.stop()
+            player.prepare()
+            return
+        }
+
+        player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+            .setTrackTypeDisabled(
+                C.TRACK_TYPE_VIDEO,
+                true,
+            )
+            .build()
+        // The playback-thread message runs after deselection has reset the video decoder.
+        player.createMessage { _, _ ->
+            if (mediaSession?.player === player) {
+                player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+                    .setTrackTypeDisabled(
+                        C.TRACK_TYPE_VIDEO,
+                        false,
+                    )
+                    .build()
+            }
+        }.setLooper(player.applicationLooper).send()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun playbackHdrSupport(): PlaybackHdrSupport {
+        val hdrTypes = getSystemService(DisplayManager::class.java)
+            ?.getDisplay(playbackDisplayId)
+            ?.hdrCapabilities?.supportedHdrTypes ?: intArrayOf()
+        val hdr10Plus = Display.HdrCapabilities.HDR_TYPE_HDR10_PLUS in hdrTypes
+        val dolbyVision = Display.HdrCapabilities.HDR_TYPE_DOLBY_VISION in hdrTypes
+        return PlaybackHdrSupport(
+            pq = Display.HdrCapabilities.HDR_TYPE_HDR10 in hdrTypes || hdr10Plus || dolbyVision,
+            hdr10PlusFallback = hdr10Plus && !dolbyVision,
+        )
+    }
+
+    private fun supportsHdr10PlusFallback(): Boolean = playbackHdrSupport().hdr10PlusFallback
+
+    private fun supportsDolbyVisionConversion(item: MediaItem?, format: Format?): Boolean =
+        item?.supportsDolbyVisionConversion == true &&
+            format?.canConvertDolbyVisionToHdr10Plus() == true &&
+            !format.hasNativeHdr10Plus(hdrToneMapping.hasHdr10PlusInput) &&
+            supportsHdr10PlusFallback()
+
+    private fun Timeline.windowUidAt(index: Int): Any? = if (index in 0 until windowCount) {
+        getWindow(
+            index,
+            Timeline.Window(),
+        ).uid
+    } else {
+        null
+    }
+
+    private fun canToggleHdr(source: VideoDynamicRange?, output: VideoDynamicRange?): Boolean =
+        Build.VERSION.SDK_INT >= 31 &&
+            decoderManager.activeVideoMode?.playerMode() != DecoderMode.FFMPEG &&
+            source != null && source != VideoDynamicRange.SDR &&
+            (hdrToneMapping.hdrEnabled || output == VideoDynamicRange.SDR)
+
     private fun publishDecoderState() {
         val session = mediaSession ?: return
         val recoveryState = decoderRecoveryManager.state
+        val player = session.player as? ExoPlayer
+        val videoFormat = player?.videoFormat
+            ?.takeIf {
+                player.currentTracks.isTypeSelected(C.TRACK_TYPE_VIDEO) &&
+                    player.playerError == null
+            }
+        val videoDynamicRange = videoFormat?.videoDynamicRange()
+        val isSoftwareVideo = decoderManager.activeVideoMode?.playerMode() == DecoderMode.FFMPEG
+        val outputRange = if (isSoftwareVideo) VideoDynamicRange.SDR else hdrToneMapping.outputRange
+        if (pendingHdrSwitch?.renderedFrame == true && videoDynamicRange != null) {
+            pendingHdrSwitch = null
+        }
+        val pending = pendingHdrSwitch
+        val canConvert = pending?.canConvertDolbyVision
+            ?: supportsDolbyVisionConversion(
+                player?.currentMediaItem,
+                videoFormat,
+            )
         session.sessionExtras = Bundle(session.sessionExtras).apply {
+            if (canConvert) {
+                putBoolean(
+                    CustomCommands.DOLBY_VISION_CONVERSION_KEY,
+                    convertDolbyVision,
+                )
+            } else {
+                remove(CustomCommands.DOLBY_VISION_CONVERSION_KEY)
+            }
+            putBoolean(
+                CustomCommands.CAN_TOGGLE_HDR_KEY,
+                pending?.canToggleHdr ?: canToggleHdr(
+                    videoDynamicRange,
+                    outputRange,
+                ),
+            )
+            putBoolean(
+                CustomCommands.HDR_ENABLED_KEY,
+                hdrToneMapping.hdrEnabled,
+            )
+            putBoolean(
+                CustomCommands.HDR_SWITCH_IN_PROGRESS_KEY,
+                pending != null,
+            )
+            putString(
+                CustomCommands.OUTPUT_DYNAMIC_RANGE_KEY,
+                (if (pending != null) pending.outputRange else outputRange)?.name,
+            )
+            putString(
+                CustomCommands.VIDEO_DYNAMIC_RANGE_KEY,
+                (pending?.sourceRange ?: videoDynamicRange)?.name,
+            )
             putString(
                 CustomCommands.VIDEO_DECODER_MODE_KEY,
                 decoderManager.activeVideoMode?.playerMode()?.let {
@@ -1931,8 +2236,12 @@ class PlayerService : MediaSessionService() {
         }
         val shouldPrepare = player.playerError != null
         // 自动降级不写回片源，避免一次偶发失败被永久保存（见 selectDecoder 的 persist=false）
-        if (retry.trackType == DecoderTrackType.VIDEO &&
-            player.currentPosition in 1L until DECODER_RESTART_WINDOW_MS
+        // An in-place seek can interrupt the FFmpeg reader during decoder recovery.
+        val restartFfmpegReader = retry.trackType == DecoderTrackType.VIDEO &&
+            retry.mode == DecoderMode.FFMPEG &&
+            player.currentMediaItem?.usesFfmpegExtractor == true &&
+            !ffmpegReaderFailed
+        if (retry.trackType == DecoderTrackType.VIDEO && !restartFfmpegReader &&            player.currentPosition in 1L until DECODER_RESTART_WINDOW_MS
         ) {
             player.seekTo(0)
         }
@@ -1940,7 +2249,7 @@ class PlayerService : MediaSessionService() {
             retry.trackType,
             retry.mode,
             persist = false,
-        )
+            reloadReader = restartFfmpegReader,        )
         if (shouldPrepare && player.mediaItemCount > 0) {
             player.prepare()
         }
@@ -2014,6 +2323,7 @@ class PlayerService : MediaSessionService() {
         retrySoftwareReader: Boolean = false,
     ) {
         val item = mediaSession?.player?.currentMediaItem ?: return
+        if (trackType == DecoderTrackType.VIDEO) pendingHdrSwitch = null
         val mode = when (trackType) {
             DecoderTrackType.VIDEO -> item.videoDecoderBackend
             DecoderTrackType.AUDIO -> item.mediaMetadata.audioDecoderMode ?: DecoderMode.AUTO
@@ -2033,6 +2343,8 @@ class PlayerService : MediaSessionService() {
             },
             // shortcut: use source eligibility until NextLib exposes native codec compatibility.
             retrySoftwareReader = retrySoftwareReader,
+            preferSoftware = trackType == DecoderTrackType.VIDEO && mode == DecoderMode.HW_PLUS &&
+                !ffmpegReaderFailed && item.prefersProgramStreamReader(),
             canTryHwPlus = trackType == DecoderTrackType.VIDEO && !ffmpegReaderFailed &&
                 item.copy(videoDecoderMode = DecoderMode.HW_PLUS).usesFfmpegExtractor,
             showConfirmation =
@@ -2049,12 +2361,27 @@ class PlayerService : MediaSessionService() {
      * [persist] 为 false 时只改 nextlib 侧的解码器选择，不把模式写回 MediaItem。
      * 自动降级必须走这条路径：写回的话，一次偶发失败就会把「软解+」永久钉在这部片源上，
      * 用户下次打开直接失败，看起来就是「第一次能播、之后再也播不了」。
+     * [reloadReader] 是上游新增的 FFmpeg reader 重启标记（切 MediaSource，不是换解码器）。
      */
     private fun selectDecoder(
         trackType: DecoderTrackType,
         mode: DecoderMode,
         persist: Boolean = true,
+        reloadReader: Boolean = false,
     ) {
+        val player = mediaSession?.player
+        val mediaItem = player?.currentMediaItem
+        // persist=false 时 updatedItem 为 null，下方写回整体跳过（保我方自动降级语义）
+        val updatedItem = if (persist) mediaItem?.let {
+            when (trackType) {
+                DecoderTrackType.VIDEO -> it.withServiceVideoDecoder(mode)
+                DecoderTrackType.AUDIO -> it.copy(audioDecoderMode = mode)
+            }
+        } else null
+        val shouldReloadSource = persist && trackType == DecoderTrackType.VIDEO &&
+            mediaItem != null && updatedItem != null &&
+            (reloadReader || mediaItem.usesFfmpegExtractor != updatedItem.usesFfmpegExtractor)
+
         when (trackType) {
             DecoderTrackType.VIDEO -> decoderManager.selectVideoDecoder(
                 mode = (
@@ -2072,37 +2399,37 @@ class PlayerService : MediaSessionService() {
                 mode = mode.systemDecoderMode,
             )
         }
-        // [persist]=false（自动降级）沿用本 fork 语义：只切 nextlib 解码器，不写回片源，
-        // 避免一次偶发失败被永久保存。上游的 withVideoDecoder/reloadSource 只在用户显式
-        // 选解码器（persist=true）时启用，以保留 HW+ / FFmpeg extractor 切换能力。
-        if (persist) {
-            val player = mediaSession?.player
-            val mediaItem = player?.currentMediaItem
-            if (mediaItem != null) {
-                val updatedItem = when (trackType) {
-                    DecoderTrackType.VIDEO -> mediaItem.withVideoDecoder(
-                        mode,
-                        useFfmpegForSoftware = !ffmpegReaderFailed,
-                    )
-
-                    DecoderTrackType.AUDIO -> mediaItem.copy(audioDecoderMode = mode)
-                }
-                if (trackType == DecoderTrackType.VIDEO &&
-                    mediaItem.usesFfmpegExtractor != updatedItem.usesFfmpegExtractor
-                ) {
-                    reloadSource(updatedItem)
-                } else {
-                    player.replaceMediaItem(
-                        player.currentMediaItemIndex,
-                        updatedItem,
-                    )
-                }
+        if (player != null && updatedItem != null) {
+            if (shouldReloadSource) {
+                // Release the old source before the new renderer can select its tracks.
+                val restartPlayer = player.playbackState != Player.STATE_IDLE
+                if (restartPlayer) player.stop()
+                reloadSource(updatedItem)
+                if (restartPlayer) player.prepare()
+            } else {
+                player.replaceMediaItem(
+                    player.currentMediaItemIndex,
+                    updatedItem,
+                )
             }
-        } else {
+        } else if (!persist) {
             AudioDiag.log("decoder fallback: $trackType -> $mode (not persisted)")
         }
         publishDecoderState()
     }
+
+    private fun MediaItem.prefersProgramStreamReader(): Boolean =
+        (mediaMetadata.videoDecoderMode ?: DecoderMode.AUTO) == DecoderMode.AUTO &&
+            isMpegProgramStream(this@PlayerService)
+
+    private fun MediaItem.withServiceVideoDecoder(mode: DecoderMode): MediaItem = withVideoDecoder(
+        mode,
+        useFfmpegForSoftware = !ffmpegReaderFailed &&
+            (usesFfmpegExtractor || !requiresStandardReaderForSoftware(this@PlayerService)),
+        // The standard PS reader can misidentify DVD LPCM as AC-3.
+        useFfmpegForAuto = !ffmpegReaderFailed &&
+            (mediaMetadata.ffmpegExtraction || isMpegProgramStream(this@PlayerService)),
+    )
 
     private fun reloadSource(item: MediaItem) {
         val player = mediaSession?.player ?: return

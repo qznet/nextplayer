@@ -1,5 +1,6 @@
 package dev.anilbeesetti.nextplayer.feature.player
 
+import android.view.Display.HdrCapabilities
 import android.widget.Toast
 import androidx.annotation.OptIn
 import androidx.compose.foundation.background
@@ -26,11 +27,13 @@ import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import dev.anilbeesetti.nextplayer.core.ui.R
 import dev.anilbeesetti.nextplayer.core.ui.theme.NextPlayerTheme
+import dev.anilbeesetti.nextplayer.feature.player.model.playbackDynamicRangeLabel
 import dev.anilbeesetti.nextplayer.feature.player.state.ControlsVisibilityState
 import dev.anilbeesetti.nextplayer.feature.player.state.PlayerOrientationEffect
 import dev.anilbeesetti.nextplayer.feature.player.state.rememberBrightnessState
 import dev.anilbeesetti.nextplayer.feature.player.state.rememberControlsVisibilityState
 import dev.anilbeesetti.nextplayer.feature.player.state.rememberCuesState
+import dev.anilbeesetti.nextplayer.feature.player.state.rememberDisplayHdrTypes
 import dev.anilbeesetti.nextplayer.feature.player.state.rememberErrorState
 import dev.anilbeesetti.nextplayer.feature.player.state.rememberPictureInPictureState
 import dev.anilbeesetti.nextplayer.feature.player.state.rememberSeekGestureState
@@ -87,6 +90,16 @@ internal fun MediaPlayerContent(
         return
     }
     val context = LocalContext.current
+    val displayHdrTypes = rememberDisplayHdrTypes()
+    val videoDynamicRange = state.decoderServiceState.videoDynamicRange
+        .takeIf { api?.videoVisible != false }
+    val supportsCurrentHdr = videoDynamicRange?.isSupportedHdr(displayHdrTypes) == true
+    val canToggleHdr = supportsCurrentHdr && state.decoderServiceState.canToggleHdr
+    val dynamicRangeLabelRes = videoDynamicRange?.playbackDynamicRangeLabel(
+        outputRange = state.decoderServiceState.outputDynamicRange,
+        displayHdrTypes = displayHdrTypes,
+    )
+
     val controlsVisibilityState = rememberControlsVisibilityState(
         player = player,
         hideAfter = playerPreferences.controllerAutoHideTimeout.seconds,
@@ -223,6 +236,14 @@ internal fun MediaPlayerContent(
             seekGestureState = seekGestureState,
             videoZoomAndContentScaleState = videoZoomAndContentScaleState,
             dpadUpDown = api?.dpadUpDown,
+            dynamicRangeLabelRes = dynamicRangeLabelRes,
+            onHdrEnabledChange = if (canToggleHdr) {
+                { enabled -> onAction(PlayerAction.SetHdrEnabled(enabled)) }
+            } else {
+                null
+            },
+            canConvertDolbyVision = HdrCapabilities.HDR_TYPE_HDR10_PLUS in displayHdrTypes &&
+                HdrCapabilities.HDR_TYPE_DOLBY_VISION !in displayHdrTypes,
             isInPictureInPicture = pictureInPictureState?.isInPictureInPictureMode == true,
             isPipSupported = pictureInPictureState?.isPipSupported == true,
             onPictureInPictureClick = {

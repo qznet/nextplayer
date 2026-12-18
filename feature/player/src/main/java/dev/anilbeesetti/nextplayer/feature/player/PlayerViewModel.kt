@@ -38,6 +38,8 @@ class PlayerViewModel(
         val playInBackground: () -> Unit,
         val setVideoDecoderMode: (DecoderMode) -> Unit,
         val setAudioDecoderMode: (DecoderMode) -> Unit,
+        val setHdrEnabled: (Boolean) -> Unit,
+        val setDolbyVisionConversion: (Boolean) -> Unit,
         val tryDecoderFallback: () -> Unit,
         val requestRename: () -> Unit,
     )
@@ -72,6 +74,12 @@ class PlayerViewModel(
             is PlayerAction.SetVideoDecoderMode -> output.setVideoDecoderMode(action.mode)
 
             is PlayerAction.SetAudioDecoderMode -> output.setAudioDecoderMode(action.mode)
+
+            is PlayerAction.SetHdrEnabled -> output.setHdrEnabled(action.enabled)
+
+            is PlayerAction.SetDolbyVisionConversion -> output.setDolbyVisionConversion(
+                action.enabled,
+            )
 
             is PlayerAction.TryDecoderFallback -> output.tryDecoderFallback()
 
@@ -217,6 +225,8 @@ sealed interface PlayerAction {
     data object PlayInBackground : PlayerAction
     data class SetVideoDecoderMode(val mode: DecoderMode) : PlayerAction
     data class SetAudioDecoderMode(val mode: DecoderMode) : PlayerAction
+    data class SetHdrEnabled(val enabled: Boolean) : PlayerAction
+    data class SetDolbyVisionConversion(val enabled: Boolean) : PlayerAction
     data object TryDecoderFallback : PlayerAction
     data class UpdateDecoderServiceState(val state: DecoderServiceState) : PlayerAction
     data class UpdatePlayWhenReady(val playWhenReady: Boolean) : PlayerAction

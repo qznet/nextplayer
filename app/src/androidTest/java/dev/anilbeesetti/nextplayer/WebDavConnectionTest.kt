@@ -1,5 +1,8 @@
 package dev.anilbeesetti.nextplayer
 
+import android.Manifest
+import android.os.Build
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
@@ -8,6 +11,7 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextReplacement
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.rule.GrantPermissionRule
@@ -27,7 +31,14 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class WebDavConnectionTest {
     @get:Rule(order = 0)
-    val permissionRule: GrantPermissionRule = GrantPermissionRule.grant(storagePermission)
+    val permissionRule: GrantPermissionRule = if (Build.VERSION.SDK_INT >= 37) {
+        GrantPermissionRule.grant(
+            storagePermission,
+            Manifest.permission.ACCESS_LOCAL_NETWORK,
+        )
+    } else {
+        GrantPermissionRule.grant(storagePermission)
+    }
 
     @get:Rule(order = 1)
     val composeRule = createAndroidComposeRule<MainActivity>()
@@ -126,7 +137,10 @@ class WebDavConnectionTest {
                         text = text(R.string.test_and_save),
                     ).fetchSemanticsNodes().isEmpty()
             }
-            composeRule.onNodeWithText(text = connectionName).performClick()
+            // Invoke the row action so this WebDAV test is independent of touch hit-testing.
+            composeRule.onNodeWithText(text = connectionName)
+                .assertIsDisplayed()
+                .performSemanticsAction(SemanticsActions.OnClick)
             composeRule.waitUntil(timeoutMillis = 20_000) {
                 composeRule.onAllNodesWithText(
                     text = "webdav-regression.mp4",

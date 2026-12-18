@@ -104,6 +104,6 @@ jobs:
           )
           gh release create latest \
             --target main \
-            --title "NextPlayer TV 版 v0.21.0-tv（全量合并上游 188 commit + 上下键倍速 + 音频直通 + dpadUpDown 可选调速）" \
+            --title "NextPlayer TV 版 v0.22.0-tv（合并上游 38 commit + DV转HDR10+ / SMB访客修复 + 上下键倍速 + 音频直通）" \
             --notes "$NOTES" \
             app/build/outputs/apk/release-with-debug-signing/*.apk

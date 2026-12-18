@@ -11,21 +11,28 @@ import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
@@ -36,6 +43,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.IntOffset
@@ -58,6 +66,11 @@ fun BoxScope.MoreOptionsView(
     onRename: (() -> Unit)?,
     onInfo: (() -> Unit)?,
     onDismissInfo: () -> Unit,
+    hdrEnabled: Boolean = false,
+    hdrSwitchInProgress: Boolean = false,
+    onHdrEnabledChange: ((Boolean) -> Unit)? = null,
+    dolbyVisionConversion: Boolean? = null,
+    onDolbyVisionConversionChange: (Boolean) -> Unit = {},
 ) {
     val buttonsFocusRequester = remember { FocusRequester() }
     val infoFocusRequester = remember { FocusRequester() }
@@ -120,6 +133,11 @@ fun BoxScope.MoreOptionsView(
                         onShare = onShare,
                         onRename = onRename,
                         onInfo = onInfo,
+                        hdrEnabled = hdrEnabled,
+                        hdrSwitchInProgress = hdrSwitchInProgress,
+                        onHdrEnabledChange = onHdrEnabledChange,
+                        dolbyVisionConversion = dolbyVisionConversion,
+                        onDolbyVisionConversionChange = onDolbyVisionConversionChange,
                     )
                 }
             }
@@ -135,6 +153,11 @@ private fun MoreOptionsButtons(
     onShare: (() -> Unit)?,
     onRename: (() -> Unit)?,
     onInfo: (() -> Unit)?,
+    hdrEnabled: Boolean,
+    hdrSwitchInProgress: Boolean,
+    onHdrEnabledChange: ((Boolean) -> Unit)?,
+    dolbyVisionConversion: Boolean?,
+    onDolbyVisionConversionChange: (Boolean) -> Unit,
 ) {
     val trackOptions = PlayerTopAction.entries.drop(inlineActionCount)
     val minColumnWidth = 72.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
@@ -183,7 +206,65 @@ private fun MoreOptionsButtons(
                     onClick = onInfo,
                 )
             }
+            if (onHdrEnabledChange != null) {
+                item(
+                    key = R.string.hdr_playback,
+                    span = { GridItemSpan(maxLineSpan) },
+                ) {
+                    MoreOptionSwitch(
+                        label = stringResource(R.string.hdr_playback),
+                        checked = hdrEnabled,
+                        enabled = !hdrSwitchInProgress,
+                        onCheckedChange = onHdrEnabledChange,
+                    )
+                }
+            }
+            if (dolbyVisionConversion != null) {
+                item(
+                    key = R.string.dolby_vision_to_hdr10_plus,
+                    span = { GridItemSpan(maxLineSpan) },
+                ) {
+                    MoreOptionSwitch(
+                        label = stringResource(R.string.dolby_vision_to_hdr10_plus),
+                        checked = dolbyVisionConversion,
+                        enabled = !hdrSwitchInProgress,
+                        onCheckedChange = onDolbyVisionConversionChange,
+                    )
+                }
+            }
         }
+    }
+}
+
+@Composable
+private fun MoreOptionSwitch(
+    label: String,
+    checked: Boolean,
+    enabled: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .tvFocusRing(shape = RoundedCornerShape(4.dp))
+            .clip(RoundedCornerShape(4.dp))
+            .toggleable(
+                value = checked,
+                enabled = enabled,
+                role = Role.Switch,
+                onValueChange = onCheckedChange,
+            )
+            .heightIn(min = 48.dp)
+            .padding(4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Text(text = label)
+        Switch(
+            checked = checked,
+            enabled = enabled,
+            onCheckedChange = null,
+        )
     }
 }
 
