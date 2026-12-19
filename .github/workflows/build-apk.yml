@@ -83,6 +83,7 @@ jobs:
 
           **1. 遥控器调速**
           全屏播放 DPAD_UP/DOWN 按 0.1 步进调倍速（0.2~4.0），带 Toast 提示。
+          单次单击可连续累加（本地速度基准避免 MediaController 回传覆盖导致卡在 1.1/0.9）。
 
           **2. 音频管线按速度自动切换（无任何设置开关）**
           - 1.0 倍速：压缩音轨（AC3 / E-AC3）**原样直通**给功放，5.1 / Atmos 由功放解码，
@@ -99,11 +100,10 @@ jobs:
 
           包名 dev.anilbeesetti.nextplayer.release（debug key 签名）。
           ABI 策略：日常/测试构建默认只出 armeabi-v7a；只有正式版发布或明确指定时才出全量（arm64-v8a / x86 / universal）。
-          上游每次有更新，本 release 会自动重建。
           EOF
           )
           gh release create latest \
             --target main \
-            --title "NextPlayer TV 版 v0.22.0-tv（合并上游 38 commit + DV转HDR10+ / SMB访客修复 + 上下键倍速 + 音频直通）" \
+            --title "NextPlayer TV 版 v0.22.1-tv（合并上游 38 commit + DV转HDR10+ / SMB访客修复 + 上下键倍速 + 单击调速修复 + 音频直通）" \
             --notes "$NOTES" \
             app/build/outputs/apk/release-with-debug-signing/*.apk
