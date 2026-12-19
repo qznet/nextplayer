@@ -2,6 +2,7 @@ package dev.anilbeesetti.nextplayer.feature.player.state
 
 import android.content.Context
 import android.media.AudioManager
+import android.os.SystemClock
 import android.widget.Toast
 import androidx.annotation.OptIn
 import androidx.compose.runtime.Composable
@@ -33,6 +34,14 @@ import kotlinx.coroutines.launch
 private const val SPEED_STEP = 0.1f
 private const val MIN_SPEED = 0.2f
 private const val MAX_SPEED = 4.0f
+
+/**
+ * 本地速度基准的有效期。MediaController.setPlaybackSpeed 是乐观更新，但本 fork 每次
+ * 调速都会触发音频重选（setTrackSelectionParameters），随之而来的 PlayerInfo 回传会把
+ * player.playbackParameters.speed 短暂覆盖回旧值。若每次按键都从读回值算，单击就会卡在
+ * 第一档（1.1/0.9），只有长按能在回传覆盖前连涨。有效期内的连按一律以本地基准累加。
+ */
+private const val SPEED_BASE_TTL_MS = 1500L
 
 @Composable
 internal fun rememberPlayerKeyInputState(
@@ -89,6 +98,10 @@ internal class PlayerKeyInputState(
         private set
 
     private var resetJob: Job? = null
+
+    // 本地速度基准：见 [SPEED_BASE_TTL_MS]。null 表示尚未建立，回退到 player 读回值。
+    private var speedBase: Float? = null
+    private var speedBaseAtMs: Long = 0L
 
     @OptIn(UnstableApi::class)
     fun onKeyEvent(keyEvent: KeyEvent): Boolean {
@@ -241,16 +254,30 @@ internal class PlayerKeyInputState(
     /**
      * 按步进调整播放速度。
      *
-     * 读取当前速度必须用 [Player.getPlaybackParameters]`.speed`：该 media3 版本下
-     * `player.playbackSpeed` 属性未解析。每步都做一次十分位量化，避免 0.1f 反复累加
+     * 当前速度优先取本地基准（[speedBase]）：UI 层的 player 是 MediaController，
+     * setPlaybackSpeed 虽是乐观更新，但本 fork 每次调速都会触发服务端音频重选，
+     * 紧随的 PlayerInfo 回传会把 player.playbackParameters.speed 临时覆盖回旧值。
+     * 若每步都从读回值累加，单击就会卡在 1.1/0.9，只有长按能连涨。
+     * 基准在 [SPEED_BASE_TTL_MS] 内有效（覆盖正常连按间隔），过期后重新以 player 读回值
+     * 为准，这样通过 UI 速度选择器 / API 从外部改过的速度也能被正确接续。
+     *
+     * 读回值必须走 [Player.getPlaybackParameters]`.speed`：该 media3 版本下
+     * `player.playbackSpeed` 属性未解析。每步都做十分位量化，避免 0.1f 反复累加
      * 产生 1.2999998 这类浮点漂移（Toast 用 %.1f 格式化，量化后显示与实际一致）。
      */
     private fun changeSpeedBy(delta: Float) {
-        val current = (player.playbackParameters.speed * 10f).roundToInt() / 10f
+        val now = SystemClock.elapsedRealtime()
+        val playerSpeed = (player.playbackParameters.speed * 10f).roundToInt() / 10f
+        val current = speedBase?.takeIf { now - speedBaseAtMs <= SPEED_BASE_TTL_MS }
+            ?: playerSpeed
         val target = (((current + delta) * 10f).roundToInt() / 10f).coerceIn(
             MIN_SPEED,
             MAX_SPEED,
         )
+        speedBase = target
+        speedBaseAtMs = now
+        // 跟本地基准比，而不是被回传覆盖的 playerSpeed：否则下键回退时若读回值
+        // 恰好等于 target 就会漏下发，UI 与实际速度对不上。
         if (target != current) player.setPlaybackSpeed(target)
         Toast.makeText(
             context,
