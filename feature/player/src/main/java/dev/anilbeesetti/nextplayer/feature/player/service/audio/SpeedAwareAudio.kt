@@ -131,7 +131,7 @@ class PassthroughGateAudioSink(private val mode: AudioSpeedPcmMode, delegate: Au
      * 这条 mime 在本机**到底能不能解码**（由 service 按当前解码器模式注入）。
      *
      * 闸门只应该拦「能解码但不想直通」的格式。拦掉一条根本没有解码器的音轨
-     * （本机 ARC 不认 DTS / DTS-HD / TrueHD，平台也没有对应解码器）等于把它变成静音——
+     * （如无软解时的 DTS / TrueHD）等于把它变成静音——
      * 这正是「开关启用后有的视频没声音」的原因：宁可保留直通（或直接不支持），也不能装成
      * 能解码却送不出一个采样。
      */
@@ -195,7 +195,7 @@ class PassthroughGateAudioSink(private val mode: AudioSpeedPcmMode, delegate: Au
 
     /**
      * 把某个 mime 拉黑：之后不再尝试直通，退回解码。
-     * 用于直通初始化失败的兜底（本机 ARC 不支持 DTS / TrueHD，失败后不应反复重试）。
+     * 用于直通初始化失败的兜底（实测失败的 mime 不应在同一片源里反复重试）。
      */
     fun revoke(mimeType: String?) {
         if (mimeType.isNullOrEmpty()) return
@@ -662,10 +662,11 @@ class SpeedAwareRenderersFactory(context: Context) : NextRenderersFactory(contex
                 "platformSpeed=off)",
         )
         val builder = DefaultAudioSink.Builder(context)
-        // 对齐 just-plus-player（电视上实测能跟着倍速动态切换的那版）的做法：
-        // 默认采信**路由自己报的能力**，只有路由什么压缩格式都不报时才伪造兜底。
+        // 默认采信路由自己报的能力；但 Android 9 电视能力表缺 DTS 系时（见
+        // sinkCapabilities），主动补全声明，否则 media3 根本不会尝试 DTS 直通。
         // 造假能力的代价是 media3 不再监听热插拔（Builder(context) 会注册路由能力回调，
-        // 被 setAudioCapabilities 覆盖掉就等于宣布"我不信路由的答案"）。
+        // 被 setAudioCapabilities 覆盖掉就等于宣布"我不信路由的答案"）；本机作为 HDMI
+        // source 收不到插拔广播，故无实际损失。
         sinkCapabilities(context)?.let { builder.setAudioCapabilities(it) }
         val sink = builder
             .setEnableFloatOutput(enableFloatOutput)
@@ -805,34 +806,41 @@ private fun isHardwareCodec(info: MediaCodecInfo): Boolean {
 /**
  * 需要伪造 [AudioCapabilities] 时才返回非 null，否则交给 media3 用路由自己的答案。
  *
- * 判定只看一件事：路由报不报得出 AC3 / E-AC3。
- * - 报得出（本机就是这样，`system reported ...` 里带着 5=AC3、6=E-AC3）→ 返回 null，
+ * 判定看路由报不报得出 DTS / DTS-HD：
+ * - 报得出（说明 HDMI 广播或 direct profile 给出了完整能力）→ 返回 null，
  *   builder 保持 `Builder(context)` 的能力监听，热插拔照旧；
- * - 报不出 → 直通永远不会发生，这时才用 [forcedAudioCapabilities] 兜底。
+ * - 报不出（本机 Android 9 电视是 HDMI source，收不到 `ACTION_HDMI_AUDIO_PLUG`，
+ *   `external_surround_sound_enabled` 又只给 PCM/AC3/E-AC3）→ 系统能力表恒缺
+ *   DTS / DTS-HD / TrueHD，必须用 [forcedAudioCapabilities] 补全，否则 media3 在
+ *   `AudioCapabilities.supportsEncoding()` 处就直接拒绝直通，根本不会碰 AudioTrack。
+ *
+ * 实测依据：同机 mpvEx-TV（`audio-spdif=ac3,eac3,dts,truehd,dts-hd`）与 Kodi 均能
+ * 直通 DTS / DTS-HD；`/vendor/etc/audio_policy_configuration.xml` 里 ARC devicePort
+ * 的静态 profile 只是声明，不代表 AudioTrack IEC61937 码流直写的实际能力。
  */
 @UnstableApi
 fun sinkCapabilities(context: Context): AudioCapabilities? {
     val caps = AudioCapabilities.getCapabilities(context)
-    val routeKnowsAc3 = caps.supportsEncoding(AudioFormat.ENCODING_AC3) ||
-        caps.supportsEncoding(AudioFormat.ENCODING_E_AC3)
+    val routeKnowsDts = caps.supportsEncoding(AudioFormat.ENCODING_DTS) ||
+        caps.supportsEncoding(AudioFormat.ENCODING_DTS_HD)
     AudioDiag.log(
-        "sink capabilities: ${if (routeKnowsAc3) "as the route reports" else "forced"} ($caps)",
+        "sink capabilities: ${if (routeKnowsDts) "as the route reports" else "forced"} ($caps)",
     )
-    return if (routeKnowsAc3) null else forcedAudioCapabilities(context)
+    return if (routeKnowsDts) null else forcedAudioCapabilities(context)
 }
 
 /**
- * 伪造 [AudioCapabilities]，只为让 media3 肯发起直通。
+ * 补全 [AudioCapabilities]，让 media3 肯为 DTS 系发起直通。
  *
  * 构成：
  * - 始终声明 PCM16（否则连普通播放都会被判不支持）；
  * - 系统自己认得的一律保留（某些机型 / 接了功放时是真的会报）；
- * - 再强行加入 **AC3 与 E-AC3**——这是本机 ARC 端口物理支持的全部压缩格式
- *   （`/vendor/etc/audio_policy_configuration.xml` 里 HDMI ARC 只注册了这两个 profile）。
+ * - 再强行加入 AC3 / E-AC3 / DTS / DTS-HD / TrueHD，与 mpvEx-TV 的
+ *   `PASSTHROUGH_FORMATS = "ac3,eac3,dts,truehd,dts-hd"` 对齐。
  *
- * 刻意**不声明** DTS / DTS-HD / TrueHD / AC-4：本机 ARC 端口不认这些格式，声明了
- * 只会让 media3 去尝试直通、AudioTrack 初始化失败后报播放错误。不声明则 media3
- * 自动解码成 PCM 再折叠成 2 声道，反而是可用的降级路径。
+ * 不强行加入 AC-4：mpvEx-TV 也没声明它，且 ARC 上风险高；若系统自己报得出则保留。
+ * 代价是 `Builder.setAudioCapabilities` 会失去热插拔监听，但本机作为 HDMI source
+ * 本来就收不到 HDMI 插拔广播，因此没有实际损失。
  */
 @UnstableApi
 fun forcedAudioCapabilities(context: Context): AudioCapabilities {
@@ -872,8 +880,11 @@ private val REPORTABLE_ENCODINGS = intArrayOf(
     AudioFormat.ENCODING_DOLBY_TRUEHD,
 )
 
-/** 本机 ARC 端口物理支持、必须强行声明的编码。 */
+/** 实测本机可直通、Android 9 能力表却报不出的编码（对齐 mpvEx-TV 的 audio-spdif 列表）。 */
 private val PASSTHROUGH_ENCODINGS = intArrayOf(
     AudioFormat.ENCODING_AC3,
     AudioFormat.ENCODING_E_AC3,
+    AudioFormat.ENCODING_DTS,
+    AudioFormat.ENCODING_DTS_HD,
+    AudioFormat.ENCODING_DOLBY_TRUEHD,
 )

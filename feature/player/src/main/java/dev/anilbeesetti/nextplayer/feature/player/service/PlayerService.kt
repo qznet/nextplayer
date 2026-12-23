@@ -1812,7 +1812,7 @@ class PlayerService : MediaSessionService() {
             setDecoderManager(decoderManager = decoderManager)
             // sink 的输出配置在建 player 时定死，所以这里是唯一能设进去的时机。
             // 改设置后重开播放器生效（设置页里已写明）。
-            // 闸门只拦「真能解码」的格式：本机 ARC 不认 DTS/TrueHD，平台也没有对应解码器，
+            // 闸门只拦「真能解码」的格式：DTS/TrueHD 在本机可直通，但没有平台解码器，
             // 拦掉它们等于把这条音轨变成静音（开关启用后有的视频没声音就是这么来的）。
             decodeCheck =
                 { mime ->
