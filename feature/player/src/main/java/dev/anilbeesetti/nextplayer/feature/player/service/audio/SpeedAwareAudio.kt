@@ -661,13 +661,17 @@ class SpeedAwareRenderersFactory(context: Context) : NextRenderersFactory(contex
                 "upstreamPlaybackParams=$enableAudioOutputPlaybackParameters " +
                 "platformSpeed=off)",
         )
-        val builder = DefaultAudioSink.Builder(context)
         // 默认采信路由自己报的能力；但 Android 9 电视能力表缺 DTS 系时（见
         // sinkCapabilities），主动补全声明，否则 media3 根本不会尝试 DTS 直通。
-        // 造假能力的代价是 media3 不再监听热插拔（Builder(context) 会注册路由能力回调，
-        // 被 setAudioCapabilities 覆盖掉就等于宣布"我不信路由的答案"）；本机作为 HDMI
-        // source 收不到插拔广播，故无实际损失。
-        sinkCapabilities(context)?.let { builder.setAudioCapabilities(it) }
+        // 关键：声明能力必须用**无 context** 的 DefaultAudioSink.Builder() ——
+        // DefaultAudioSink.build() 在有 context 时向 provider 传 null，且
+        // AudioTrackAudioOutputProvider.Builder.setAudioCapabilities() 只在
+        // context == null 时才保存，所以 Builder(context).setAudioCapabilities(...) 是静默无效的。
+        // 代价是失去热插拔监听；本机作为 HDMI source 收不到插拔广播，无实际损失。
+        @Suppress("DEPRECATION")
+        val builder = sinkCapabilities(context)?.let { declared ->
+            DefaultAudioSink.Builder().setAudioCapabilities(declared)
+        } ?: DefaultAudioSink.Builder(context)
         val sink = builder
             .setEnableFloatOutput(enableFloatOutput)
             .setEnableAudioOutputPlaybackParameters(askPlatformSpeed)
