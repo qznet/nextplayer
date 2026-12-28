@@ -1,11 +1,11 @@
 package dev.anilbeesetti.nextplayer.feature.player.service.audio
 
+import android.app.UiModeManager
 import android.content.Context
+import android.content.res.Configuration
 import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioManager
-import android.media.MediaCodecInfo
-import android.media.MediaCodecList
 import android.os.Build
 import android.util.Log
 import androidx.media3.common.C
@@ -19,7 +19,7 @@ import androidx.media3.exoplayer.audio.AudioCapabilities
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.audio.ForwardingAudioSink
-import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.DecoderMode
+import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.NextRenderersFactory
 import java.io.File
 import java.nio.ByteBuffer
@@ -27,6 +27,23 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.CopyOnWriteArraySet
+
+/** TV 上必须由 FFmpeg 解码、不能交给平台解码器的重型环绕音 mime（与 just-plus-player 一致）。 */
+internal val HEAVY_TV_AUDIO_MIMES = setOf(
+    MimeTypes.AUDIO_AC3,
+    MimeTypes.AUDIO_E_AC3,
+    MimeTypes.AUDIO_E_AC3_JOC,
+    MimeTypes.AUDIO_DTS,
+    MimeTypes.AUDIO_DTS_HD,
+    MimeTypes.AUDIO_DTS_EXPRESS,
+    MimeTypes.AUDIO_TRUEHD,
+)
+
+/** 是否为电视 UI 模式：动态透传的解码器路由只在电视上生效。 */
+internal fun isTelevision(context: Context): Boolean {
+    val uiModeManager = context.getSystemService(Context.UI_MODE_SERVICE) as? UiModeManager
+    return uiModeManager?.currentModeType == Configuration.UI_MODE_TYPE_TELEVISION
+}
 
 /**
  * 音频管线诊断日志。
@@ -127,20 +144,6 @@ class PassthroughGateAudioSink(private val mode: AudioSpeedPcmMode, delegate: Au
 
     private val deniedMimes = CopyOnWriteArraySet<String>()
 
-    /**
-     * 这条 mime 在本机**到底能不能解码**（由 service 按当前解码器模式注入）。
-     *
-     * 闸门只应该拦「能解码但不想直通」的格式。拦掉一条根本没有解码器的音轨
-     * （本机 ARC 不认 DTS / DTS-HD / TrueHD，平台也没有对应解码器）等于把它变成静音——
-     * 这正是「开关启用后有的视频没声音」的原因：宁可保留直通（或直接不支持），也不能装成
-     * 能解码却送不出一个采样。
-     */
-    @Volatile
-    var decodeCheck: ((String?) -> Boolean)? = null
-
-    /** [decodeCheck] 的备忘：supportsFormat 会被问很多次，别每次都翻一遍 MediaCodecList。 */
-    private val decodeCache = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
-
     /** 当前 AudioTrack 是否在以压缩码流直通。 */
     @Volatile
     var isPassthrough: Boolean = false
@@ -224,17 +227,11 @@ class PassthroughGateAudioSink(private val mode: AudioSpeedPcmMode, delegate: Au
     private fun refused(format: Format): Boolean {
         val mimeType = format.sampleMimeType
         if (mimeType != null && deniedMimes.contains(mimeType)) return true
-        if (!mode.forceDecode || !isCompressed(format)) return false
-        // 拦了就必须能解码：解不出来的格式继续走直通，宁可速度不生效也不能静音。
-        val check = decodeCheck ?: return true
-        val known = mimeType?.let { decodeCache[it] }
-        if (known != null) return known
-        val decodable = check(mimeType)
-        if (mimeType != null) decodeCache[mimeType] = decodable
-        if (!decodable) {
-            AudioDiag.log("gate: $mimeType 本机解不出来，继续允许直通（不拦）")
-        }
-        return decodable
+        // 不要用「平台码表里有没有这个 mime 的解码器」来决定拦不拦：TCL 的
+        // media_codecs.xml 只声明 audio/ac3、audio/eac3，eac3-joc / dts / truehd 一律没有，
+        // 按码表判定会让闸门永远不关、倍速切不到 2ch PCM。这些 mime 由 nextlib 的
+        // FfmpegAudioRenderer 兜底，与平台 MediaCodecList 无关。
+        return mode.forceDecode && isCompressed(format)
     }
 
     private fun isCompressed(format: Format): Boolean {
@@ -404,7 +401,8 @@ internal class DownmixToStereoAudioProcessor(private val routePcmChannels: Int) 
          * 各声道布局的 2.0 折叠系数（[声道][0/1] = 左/右）。
          *
          * 顺序沿用 Android 解码器的默认输出布局：FL FR [FC] [LFE] [BL BR] [SL SR]。
-         * LFE 一律丢弃（2.0 折叠不保留低频效果声道，否则会糊掉人声）。
+         * LFE 无方向性，按 [LFE_GAIN] 均分进左右（与 just-plus-player / mpvEx-TV 一致），
+         * 丢掉会让倍速切到 2ch 后低频明显发薄；峰值由 [HEADROOM] 与 [bend] 兜住。
          */
         fun layoutFor(channels: Int): Array<FloatArray>? = when (channels) {
             3 -> arrayOf( // FL FR FC
@@ -613,10 +611,6 @@ class SpeedAwareRenderersFactory(context: Context) : NextRenderersFactory(contex
     /** 本机输出路由能承载的 PCM 声道数（启动时探测一次，播放中不会变）。 */
     val routePcmChannels: Int = pcmChannelsOfRoute(context)
 
-    /** 「这条 mime 在本机能不能解码」，由 service 按当前解码器模式注入，闸门据此决定拦不拦。 */
-    @Volatile
-    var decodeCheck: ((String?) -> Boolean)? = null
-
     var gateSink: PassthroughGateAudioSink? = null
         private set
 
@@ -635,6 +629,34 @@ class SpeedAwareRenderersFactory(context: Context) : NextRenderersFactory(contex
         //   PREFER(=2) 扩展渲染器索引在核心渲染器**之前** → 扩展优先（FFmpeg 抢轨道，破坏直通）
         // 源码 DefaultRenderersFactory 第 84~102 行写得很清楚。
         setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
+        // 动态透传的决定性一步：TV 上把重型环绕音频从**平台解码器**摘走（所有容器一视同仁）。
+        // 1x 不受影响：MediaCodecAudioRenderer.supportsFormat 先问 audioSink.supportsFormat，
+        //   闸门放行 → bypass 直通，根本不查解码器列表；
+        // 非 1x：闸门拒绝直通 → 平台解码器列表为空 → 轮到 FfmpegAudioRenderer 解成 PCM →
+        //   Downmix → Sonic（保调）→ 2ch PCM。
+        // 以前只在 MKV 上挡、MP4 不挡，MP4 的 E-AC3 落到 OMX.MS.AC3.Decoder，media3 给它
+        // 下发 operating-rate = 48000 × speed（1.1x = 52800，超出该解码器的 8–48kHz）→
+        // 解出的 PCM 变调「大舌头」。所有容器都挡之后 MP4 也走 ffmpeg，才彻底正常。
+        val isTv = isTelevision(context)
+        val defaultSelector = MediaCodecSelector.DEFAULT
+        setMediaCodecSelector(
+            object : MediaCodecSelector {
+                override fun getDecoderInfos(
+                    mimeType: String,
+                    requiresSecureDecoder: Boolean,
+                    requiresTunnelingDecoder: Boolean,
+                ) = if (isTv && mimeType in HEAVY_TV_AUDIO_MIMES) {
+                    emptyList()
+                } else {
+                    defaultSelector.getDecoderInfos(
+                        mimeType,
+                        requiresSecureDecoder,
+                        requiresTunnelingDecoder,
+                    )
+                }
+            },
+        )
+        AudioDiag.log("selector ready: isTv=$isTv heavyMimes=${HEAVY_TV_AUDIO_MIMES.size}")
         // 注意：Dolby Vision **必须**交给系统 DV 解码器（OMX.MS.DOLBY_VISION.Decoder）。
         // 曾试过把 video/dolby-vision 改投 HEVC 解码器，结果画面严重偏绿/发灰 ——
         // DV Profile 5 的码流是 IPTPQc2 色彩编码，只有 DV 解码器会做颜色转换，
@@ -678,7 +700,6 @@ class SpeedAwareRenderersFactory(context: Context) : NextRenderersFactory(contex
             speedPcmMode,
             sink,
         ).also { gate ->
-            gate.decodeCheck = decodeCheck
             // 注意：这里**不能**预开闸门。
             // 本机的 Dolby 硬解是 bitstream-only（解码出来的仍是 Dolby 码流），
             // 闸门预开时 media3 首次选轨就判定"要转码"，而唯一的解码器给出的还是
@@ -739,67 +760,6 @@ fun pcmChannelsOfRoute(context: Context): Int {
         "route pcm channels=$result (any=$anyChannels hdmi=$hdmiChannels sawHdmi=$sawHdmi)",
     )
     return result
-}
-
-/**
- * 当前音频解码器模式能否解出 [mimeType]。
- *
- * 非 1 倍速时必须解码压缩音轨才能变速。若用户把音频解码器钉在「软解+」
- * （`DecoderMode.SOFTWARE`，只用 `c2.android.*` / `OMX.google.*`）而本机
- * E-AC3 只有厂商硬件解码器，就会陷入：闸门拦掉直通 → 解码器不存在 →
- * 音轨被判不支持 → 弹「没有支持此媒体的解码器」且静音。
- * 所以切换前先问一句；解不了就不拦直通（宁可速度不生效，也不能没声音）。
- *
- * `FFMPEG` 模式由 nextlib 的 FFmpegAudioRenderer 兜底，视为总能解码。
- */
-@UnstableApi
-fun canDecodeAudioMime(mimeType: String?, mode: DecoderMode): Boolean {
-    if (mimeType.isNullOrEmpty()) return true
-    if (mimeType == MimeTypes.AUDIO_RAW) return true
-    if (mode == DecoderMode.FFMPEG) return true
-
-    val requireHardware = mode == DecoderMode.HARDWARE
-    val requireSoftware = mode == DecoderMode.SOFTWARE
-    val codecList = runCatching { MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos }
-        .getOrDefault(emptyArray())
-    val found = codecList.any { info ->
-        if (info.isEncoder) return@any false
-        if (info.supportedTypes.none {
-                it.equals(
-                    mimeType,
-                    ignoreCase = true,
-                )
-            }
-        ) {
-            return@any false
-        }
-        val hardware = isHardwareCodec(info)
-        when {
-            requireHardware -> hardware
-            requireSoftware -> !hardware
-            else -> true
-        }
-    }
-    if (!found) {
-        AudioDiag.log("no decoder for $mimeType under mode=$mode, keeping pass-through")
-    }
-    return found
-}
-
-/** `MediaCodecInfo.isHardwareAccelerated` 是 API 29，旧机型只能按名字前缀判断。 */
-private fun isHardwareCodec(info: MediaCodecInfo): Boolean {
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-        return runCatching { info.isHardwareAccelerated }.getOrDefault(true)
-    }
-    val name = info.name
-    val software = name.startsWith("OMX.google.") ||
-        name.startsWith("OMX.ffmpeg.") ||
-        name.startsWith("c2.android.") ||
-        name.contains(
-            "software",
-            ignoreCase = true,
-        )
-    return !software
 }
 
 /**
