@@ -274,11 +274,10 @@ class PassthroughGateAudioSink(private val mode: AudioSpeedPcmMode, delegate: Au
  *
  * 本机 `pcmChannelsOfRoute()` 返回 2（ARC 口没有 PCM profile），所以 5.1 会被折叠。
  *
- * 两个音质细节（照 JustPlus.Player 的做法，报告第 7.1 节也点名要求）：
- * 1. 输出前乘 [HEADROOM]（= -6dB）。5.1 满幅求和即使系数取 0.707 也能到 1.2 倍满刻度，
- *    不留余量会削顶，听感就是破音。
- * 2. 再过一个软限幅器 [bend]：0.75 以下线性，以上按有理函数压到 ≤1.0。
- *    这样偶发过载只是被轻微压缩，而不是硬削。
+ * 电平与 mpvEx-TV 的 2.0 pan 逐项对齐（FL/FR 1.0、C/S 0.7071、LFE 0.5），**不做整体衰减**：
+ * 之前矩阵后乘 0.5（整体 −6 dB）会让倍速总响度比 1.0× 直通低 6 dB，听感干瘪、低频与包围感塌掉
+ * （2026-12-28 实测）。峰值直接交给软限幅器 [bend]：0.75 以下线性，以上按有理函数压到 ≤1.0，
+ * 偶发过载只是被轻微压缩，而不是硬削。
  */
 @UnstableApi
 internal class DownmixToStereoAudioProcessor(private val routePcmChannels: Int) :
@@ -357,8 +356,8 @@ internal class DownmixToStereoAudioProcessor(private val routePcmChannels: Int) 
                 if (gain[0] != 0f) left += gain[0] * sample
                 if (gain[1] != 0f) right += gain[1] * sample
             }
-            left = bend(left * HEADROOM)
-            right = bend(right * HEADROOM)
+            left = bend(left)
+            right = bend(right)
             if (isFloat) {
                 out.putFloat(left)
                 out.putFloat(right)
@@ -404,15 +403,12 @@ internal class DownmixToStereoAudioProcessor(private val routePcmChannels: Int) 
         const val SURROUND_GAIN = 0.7071f
 
         /**
-         * LFE 折叠增益 -9dB。
+         * LFE 折叠增益 0.5（-6dB），与 mpvEx-TV 的 pan `0.5*LFE` 同电平。
          *
-         * Dolby 规范里 2.0 折叠默认丢弃 LFE；但实测丢弃后整体听感明显发薄，
-         * 所以保留一点点低频能量。取值足够低，配合 [HEADROOM] 与 [bend] 不会过载。
+         * LFE 无方向性，均分进左右。Dolby 规范里 2.0 折叠默认丢弃 LFE；
+         * 但实测丢弃后倍速下低频/轰鸣消失、听感发薄。
          */
-        const val LFE_GAIN = 0.354f
-
-        /** 输出余量 -6dB，给软限幅器留头。 */
-        const val HEADROOM = 0.5f
+        const val LFE_GAIN = 0.5f
 
         /** 软限幅拐点。 */
         const val KNEE = 0.75f
@@ -424,7 +420,7 @@ internal class DownmixToStereoAudioProcessor(private val routePcmChannels: Int) 
          * 各声道布局的 2.0 折叠系数（[声道][0/1] = 左/右）。
          *
          * 顺序沿用 Android 解码器的默认输出布局：FL FR [FC] [LFE] [BL BR] [SL SR]。
-         * LFE 一律丢弃（2.0 折叠不保留低频效果声道，否则会糊掉人声）。
+         * LFE 按 [LFE_GAIN] 均分进左右（与 mpvEx-TV 的 pan 同电平；折成 2ch 后丢掉 LFE 会发薄）。
          */
         fun layoutFor(channels: Int): Array<FloatArray>? = when (channels) {
             3 -> arrayOf( // FL FR FC
