@@ -105,9 +105,8 @@ import dev.anilbeesetti.nextplayer.feature.player.model.VideoDynamicRange
 import dev.anilbeesetti.nextplayer.feature.player.model.playerMode
 import dev.anilbeesetti.nextplayer.feature.player.model.videoDynamicRange
 import dev.anilbeesetti.nextplayer.feature.player.service.audio.AudioDiag
-import dev.anilbeesetti.nextplayer.feature.player.service.audio.HEAVY_TV_AUDIO_MIMES
 import dev.anilbeesetti.nextplayer.feature.player.service.audio.SpeedAwareRenderersFactory
-import dev.anilbeesetti.nextplayer.feature.player.service.audio.isTelevision
+import dev.anilbeesetti.nextplayer.feature.player.service.audio.canDecodeAudioMime
 import dev.anilbeesetti.nextplayer.feature.player.utils.hasApiPosition
 import dev.anilbeesetti.nextplayer.feature.player.utils.isExplicitPlaylistItem
 import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.DecoderManager
@@ -206,8 +205,6 @@ class PlayerService : MediaSessionService() {
     // 音频管线切换（直通 <-> 解码）的状态。
     // 重选 = 临时禁用音轨类型，随后**必定**恢复（见 updateSpeedAudioMode 注释：
     // 恢复不能依赖 onTracksChanged，否则会永久静音）。
-    // 动态透传的解码器路由只在 TV 上生效（手机上保持上游的解码器选择行为）。
-    private val isTv = isTelevision(applicationContext)
     private var audioModeRetries = 0
     private var audioReselectAtMs = 0L
     private var audioReselectScheduledAtMs = 0L
@@ -257,6 +254,15 @@ class PlayerService : MediaSessionService() {
 
     /** [enforceAudioMode] 上次纠正的时间，防止看门狗与事件回调互相触发形成抖动。 */
     private var audioEnforceAtMs = 0L
+
+    /**
+     * 本片源的音轨在"强制解码"下被判为不支持过一次。
+     *
+     * 典型情形：用户把音频解码器钉在「软解+」而本机 E-AC3 只有厂商硬件解码器，
+     * 非 1 倍速时闸门拦掉直通 → 没有可用解码器 → 音轨被判不支持 → 弹解码器错误且静音。
+     * 置位后本片源不再强制解码（速度对直通轨不生效，但至少有声音），换片源时复位。
+     */
+    private var decodeBlockedForItem = false
 
     private val decoderAnalyticsListener = object : AnalyticsListener {
         override fun onEvents(player: Player, events: AnalyticsListener.Events) {
@@ -457,6 +463,7 @@ class PlayerService : MediaSessionService() {
             if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT) return
             // 新片源重新评估直通：上一部片源失败过的格式（DTS / TrueHD）不代表这部也失败
             speedAudioFactory?.gateSink?.clearDenylist()
+            decodeBlockedForItem = false
             audioReselectCount = 0
             audioReselectTimes.clear()
             audioModeStalledFor = null
@@ -1380,18 +1387,13 @@ class PlayerService : MediaSessionService() {
     /**
      * 闸门此刻**应该**处于的状态——唯一判据。
      *
-     * TV 上、非 1 倍速、且当前音轨是重型环绕 mime（由 FFmpeg 解码兜底）→ true。
+     * 非 1 倍速且这条音轨能解码 → true（解不了就别拦，宁可速度不生效也不能静音）。
      * 1 倍速恒为 false —— 全程直通，调速不动音频通路。
-     *
-     * 不再查 `MediaCodecList` / 解码器模式：TCL 的平台码表只声明 audio/ac3、audio/eac3，
-     * eac3-joc / dts / truehd 一律查不到，按「能不能解」判定会让闸门永远不关，
-     * 倍速切不到 2ch PCM（just-plus-player 实测踩过这个坑）。
      */
     private fun desiredGateDecode(): Boolean {
-        if (!isTv) return false
-        val mime = selectedAudioMime() ?: return false
-        val speed = mediaSession?.player?.playbackParameters?.speed ?: 1f
-        return abs(speed - 1f) > SPEED_UNITY_EPSILON && mime in HEAVY_TV_AUDIO_MIMES
+        val player = mediaSession?.player ?: return false
+        val speed = player.playbackParameters.speed
+        return abs(speed - 1f) > SPEED_UNITY_EPSILON && canDecodeSelectedAudio()
     }
 
     private fun updateSpeedAudioMode(speed: Float, force: Boolean = false) {
@@ -1788,6 +1790,16 @@ class PlayerService : MediaSessionService() {
         return mime in PASSTHROUGH_MIME_TYPES
     }
 
+    /** 当前解码器模式下能否解出这条音轨；解不了就不要拦直通（宁可速度不生效也不能静音）。 */
+    private fun canDecodeSelectedAudio(): Boolean {
+        if (decodeBlockedForItem) return false
+        val mime = selectedAudioMime() ?: return true
+        return canDecodeAudioMime(
+            mime,
+            decoderManager.audioMode,
+        )
+    }
+
     private fun audioModeName(passthrough: Boolean): String =
         if (passthrough) "pass-through" else "decoded"
 
@@ -1798,9 +1810,18 @@ class PlayerService : MediaSessionService() {
         // 这里只是多挂了音频闸门 / 下混 / 解码器模式三样，不覆盖上游对渲染器的改动。
         val renderersFactory = SpeedAwareRenderersFactory(applicationContext).apply {
             setDecoderManager(decoderManager = decoderManager)
-            // 闸门不再按平台码表挑「能解码」的格式：TV 上这组 mime 由 FFmpeg 兜底，
-            // 解码器路由在 factory 的 MediaCodecSelector 里统一处理。
-            AudioDiag.log("speed audio mode: passthrough with ffmpeg fallback (isTv=$isTv)")
+            // sink 的输出配置在建 player 时定死，所以这里是唯一能设进去的时机。
+            // 改设置后重开播放器生效（设置页里已写明）。
+            // 闸门只拦「真能解码」的格式：本机 ARC 不认 DTS/TrueHD，平台也没有对应解码器，
+            // 拦掉它们等于把这条音轨变成静音（开关启用后有的视频没声音就是这么来的）。
+            decodeCheck =
+                { mime ->
+                    mime == null || canDecodeAudioMime(
+                        mime,
+                        decoderManager.audioMode,
+                    )
+                }
+            AudioDiag.log("speed audio mode: passthrough with platform speed")
         }
         speedAudioFactory = renderersFactory
         trackSelector = DefaultTrackSelector(applicationContext).apply {
@@ -2286,6 +2307,7 @@ class PlayerService : MediaSessionService() {
                     "audio track unsupported while forced to decode, releasing the gate " +
                         "(decoder mode=${decoderManager.audioMode})",
                 )
+                decodeBlockedForItem = true
                 sink.setForceDecode(false)
                 requestAudioReselect("unsupported fallback")
                 return
