@@ -19,7 +19,6 @@ import androidx.media3.exoplayer.audio.AudioCapabilities
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.audio.ForwardingAudioSink
-import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.NextRenderersFactory
 import java.io.File
 import java.nio.ByteBuffer
@@ -629,34 +628,13 @@ class SpeedAwareRenderersFactory(context: Context) : NextRenderersFactory(contex
         //   PREFER(=2) 扩展渲染器索引在核心渲染器**之前** → 扩展优先（FFmpeg 抢轨道，破坏直通）
         // 源码 DefaultRenderersFactory 第 84~102 行写得很清楚。
         setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
-        // 动态透传的决定性一步：TV 上把重型环绕音频从**平台解码器**摘走（所有容器一视同仁）。
-        // 1x 不受影响：MediaCodecAudioRenderer.supportsFormat 先问 audioSink.supportsFormat，
-        //   闸门放行 → bypass 直通，根本不查解码器列表；
-        // 非 1x：闸门拒绝直通 → 平台解码器列表为空 → 轮到 FfmpegAudioRenderer 解成 PCM →
-        //   Downmix → Sonic（保调）→ 2ch PCM。
-        // 以前只在 MKV 上挡、MP4 不挡，MP4 的 E-AC3 落到 OMX.MS.AC3.Decoder，media3 给它
-        // 下发 operating-rate = 48000 × speed（1.1x = 52800，超出该解码器的 8–48kHz）→
-        // 解出的 PCM 变调「大舌头」。所有容器都挡之后 MP4 也走 ffmpeg，才彻底正常。
-        val isTv = isTelevision(context)
-        val defaultSelector = MediaCodecSelector.DEFAULT
-        setMediaCodecSelector(
-            object : MediaCodecSelector {
-                override fun getDecoderInfos(
-                    mimeType: String,
-                    requiresSecureDecoder: Boolean,
-                    requiresTunnelingDecoder: Boolean,
-                ) = if (isTv && mimeType in HEAVY_TV_AUDIO_MIMES) {
-                    emptyList()
-                } else {
-                    defaultSelector.getDecoderInfos(
-                        mimeType,
-                        requiresSecureDecoder,
-                        requiresTunnelingDecoder,
-                    )
-                }
-            },
-        )
-        AudioDiag.log("selector ready: isTv=$isTv heavyMimes=${HEAVY_TV_AUDIO_MIMES.size}")
+        // A/B（code88）：暂时不再用 setMediaCodecSelector 把 HEAVY_TV_AUDIO_MIMES 从平台
+        // 解码器摘走。code86/87 在 TCL 上「播放视频直接退出」，且 code87 已排除 DTS 能力
+        // 声明这一变量，本变量是剩下唯一的差异。nextlib 0.20.0 字节码确认
+        // DecoderMediaCodecSelector 对空列表只是原样返回、不会回填平台解码器，
+        // 所以怀疑点在于 TV 上全局拉空改变了 media3 的选轨/解码路径，而不是 nextlib 崩溃。
+        // 若回退后播放恢复，动态透传需改用「仅在非 1x 时切换」而非全局拉空的实现。
+        // 保留 HEAVY_TV_AUDIO_MIMES / isTelevision：PlayerService.desiredGateDecode 仍在用。
         // 注意：Dolby Vision **必须**交给系统 DV 解码器（OMX.MS.DOLBY_VISION.Decoder）。
         // 曾试过把 video/dolby-vision 改投 HEVC 解码器，结果画面严重偏绿/发灰 ——
         // DV Profile 5 的码流是 IPTPQc2 色彩编码，只有 DV 解码器会做颜色转换，
