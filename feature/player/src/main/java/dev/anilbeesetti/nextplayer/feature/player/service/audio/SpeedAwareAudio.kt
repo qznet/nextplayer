@@ -1,6 +1,8 @@
 package dev.anilbeesetti.nextplayer.feature.player.service.audio
 
+import android.app.UiModeManager
 import android.content.Context
+import android.content.res.Configuration
 import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioManager
@@ -19,6 +21,7 @@ import androidx.media3.exoplayer.audio.AudioCapabilities
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.audio.ForwardingAudioSink
+import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.DecoderMode
 import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.NextRenderersFactory
 import java.io.File
@@ -27,6 +30,23 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.CopyOnWriteArraySet
+
+/** TV 上必须由 FFmpeg 解码、不能交给平台解码器的重型环绕音 mime（与 just-plus-player 一致）。 */
+internal val HEAVY_TV_AUDIO_MIMES = setOf(
+    MimeTypes.AUDIO_AC3,
+    MimeTypes.AUDIO_E_AC3,
+    MimeTypes.AUDIO_E_AC3_JOC,
+    MimeTypes.AUDIO_DTS,
+    MimeTypes.AUDIO_DTS_HD,
+    MimeTypes.AUDIO_DTS_EXPRESS,
+    MimeTypes.AUDIO_TRUEHD,
+)
+
+/** 是否为电视 UI 模式：动态透传的解码器路由只在电视上生效。 */
+internal fun isTelevision(context: Context): Boolean {
+    val uiModeManager = context.getSystemService(Context.UI_MODE_SERVICE) as? UiModeManager
+    return uiModeManager?.currentModeType == Configuration.UI_MODE_TYPE_TELEVISION
+}
 
 /**
  * 音频管线诊断日志。
@@ -635,6 +655,31 @@ class SpeedAwareRenderersFactory(context: Context) : NextRenderersFactory(contex
         //   PREFER(=2) 扩展渲染器索引在核心渲染器**之前** → 扩展优先（FFmpeg 抢轨道，破坏直通）
         // 源码 DefaultRenderersFactory 第 84~102 行写得很清楚。
         setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
+        // A/B（code90）：逐项加回动态透传的第 1 步 —— TV 上把重型环绕音从平台解码器摘走。
+        // 1x 不受影响：MediaCodecAudioRenderer.supportsFormat 先问 audioSink.supportsFormat，
+        // 基线闸门放行 → bypass 直通，根本不查解码器列表。
+        // 其余部分（decodeCheck / decodeBlockedForItem / refused 按码表判定 / buildAudioSink
+        // 用 Builder(context)）全部保持 34adea5b 基线，用于隔离这一变量是否导致「播放退出」。
+        val isTv = isTelevision(context)
+        val defaultSelector = MediaCodecSelector.DEFAULT
+        setMediaCodecSelector(
+            object : MediaCodecSelector {
+                override fun getDecoderInfos(
+                    mimeType: String,
+                    requiresSecureDecoder: Boolean,
+                    requiresTunnelingDecoder: Boolean,
+                ) = if (isTv && mimeType in HEAVY_TV_AUDIO_MIMES) {
+                    emptyList()
+                } else {
+                    defaultSelector.getDecoderInfos(
+                        mimeType,
+                        requiresSecureDecoder,
+                        requiresTunnelingDecoder,
+                    )
+                }
+            },
+        )
+        AudioDiag.log("selector ready: isTv=$isTv heavyMimes=${HEAVY_TV_AUDIO_MIMES.size}")
         // 注意：Dolby Vision **必须**交给系统 DV 解码器（OMX.MS.DOLBY_VISION.Decoder）。
         // 曾试过把 video/dolby-vision 改投 HEVC 解码器，结果画面严重偏绿/发灰 ——
         // DV Profile 5 的码流是 IPTPQc2 色彩编码，只有 DV 解码器会做颜色转换，
