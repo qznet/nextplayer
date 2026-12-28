@@ -2591,9 +2591,14 @@ private const val AUDIO_MODE_VERIFY_DELAY_MS = 700L
  *
  * 切回码流要重建音频渲染器（本机实测约 0.2 秒空档），功放还会重新锁定格式。
  * 用户在 1.0~1.x 之间连按速度时，每次往返都切一次就是连续的"闪一下立体声"。
- * 缓 3 秒再切：连按期间一次都不切，只在真正停下 1 倍速时才恢复 5.1 直通。
+ *
+ * 防连按靠的是 [updateSpeedAudioMode] 每次速度变化都 removeCallbacks 再 postDelayed
+ * 重置计时器，而不是靠这个延迟有多长：连按间隔通常 <500ms，只有真正停下 1 倍速超过
+ * 本值才会切。原先取 3000 过于保守，实测从多倍速回 1.0 后要 5~6 秒才恢复多声道
+ * （3s 缓冲 + 500ms 重选间隔 + 700ms verify + 渲染器/功放锁格式，verify 失败还有一次重试）。
+ * 缩到 800ms：仍大于典型连按间隔，但把回 1 倍速的恢复压到约 2~3 秒。
  */
-private const val BITSTREAM_RESTORE_DELAY_MS = 3000L
+private const val BITSTREAM_RESTORE_DELAY_MS = 800L
 
 /** 校验不通过时最多重试几次（重试会再断一次声音，不宜多）。 */
 private const val AUDIO_MODE_MAX_RETRIES = 1
